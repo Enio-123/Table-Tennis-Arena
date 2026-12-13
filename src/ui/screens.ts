@@ -1,5 +1,5 @@
 import { h, silver, fmtDate, fmtDuration } from './dom';
-import type { Settings, ControlMode, AssistLevel } from '../app/Settings';
+import type { Settings, ControlMode, AssistLevel, CameraMode } from '../app/Settings';
 import type { MatchRecord } from '../analysis/History';
 import type { MatchReport, MetricSource } from '../analysis/PerformanceAnalyzer';
 import type { Difficulty } from '../ai/AIEngine';
@@ -173,26 +173,48 @@ export interface PlaySetup {
   firstServer: 'sorteio' | 'eu' | 'adversario';
   control: ControlMode;
   assist: AssistLevel;
+  cameraMode: CameraMode;
+}
+
+const CAMERA_MODE_OPTIONS = [
+  { value: '2d' as const, label: '2D estável' },
+  { value: '3d' as const, label: '3D' },
+];
+const CAMERA_MODE_NOTE =
+  '2D (recomendado): a raquete do jogo segue a sua raquete na tela, para os lados e para cima, como o mouse. A profundidade e o ângulo são automáticos e a direção é assistida; força e efeito vêm do seu movimento. 3D (experimental): tenta medir também a distância e a inclinação, que uma webcam erra muito.';
+const CAMERA_MODE_SHORT = '2D (recomendado): a raquete segue a sua na tela, como o mouse. 3D (experimental): tenta medir também a distância e o ângulo.';
+
+/** Escolha de como a câmera move a raquete. */
+function cameraModeGroup(value: CameraMode, onChange: (v: CameraMode) => void, note?: string): HTMLElement {
+  return group('Raquete pela câmera', seg(CAMERA_MODE_OPTIONS, value, onChange), note);
+}
+
+/** Dois grupos curtos lado a lado, com uma nota só embaixo (telas sem rolagem). */
+function pair(a: HTMLElement, b: HTMLElement, note: HTMLElement): HTMLElement {
+  return h('div', {}, h('div', { class: 'pair' }, a, b), note);
 }
 
 export function playScreen(init: PlaySetup, calibrated: boolean, onBack: () => void, onStart: (p: PlaySetup) => void): HTMLElement {
   const p = { ...init };
-  const assistNote = 'Com a câmera, o toque é decidido pela física e pela visão. A assistência só corrige a direção da devolução e aparece no placar e no relatório.';
+  const controlNote = h('div', { class: 'pair-note' }, calibrated ? 'Mouse: o toque é assistido e aparece assim no placar e no relatório.' : 'A câmera ainda não foi calibrada: ao começar com a câmera, a calibração abre antes. Mouse: o toque é assistido.');
+  const camRow = pair(
+    cameraModeGroup(p.cameraMode, (v) => (p.cameraMode = v)),
+    group('Assistência', seg([{ value: 'nenhuma' as const, label: 'Nenhuma' }, { value: 'leve' as const, label: 'Leve' }, { value: 'media' as const, label: 'Média' }, { value: 'alta' as const, label: 'Alta' }], p.assist, (v) => (p.assist = v))),
+    h('div', { class: 'pair-note' }, `${CAMERA_MODE_SHORT} Mais assistência deixa a devolução mais precisa; aparece no placar e no relatório.`),
+  );
   const body = h(
     'div',
     {},
     group('Adversário', seg((Object.keys(DIFF_LABEL) as Difficulty[]).map((d) => ({ value: d, label: DIFF_LABEL[d] })), p.difficulty, (v) => (p.difficulty = v)), 'A IA lê o efeito, se posiciona, varia os golpes e aprende onde você erra mais.'),
     group('Partida', seg([1, 3, 5, 7].map((n) => ({ value: n, label: `Melhor de ${n}` })), p.bestOf, (v) => (p.bestOf = v)), 'Games de 11 pontos com 2 de vantagem, saque troca a cada 2 pontos (regras da ITTF).'),
-    group('Primeiro saque', seg([{ value: 'sorteio' as const, label: 'Sorteio' }, { value: 'eu' as const, label: 'Eu' }, { value: 'adversario' as const, label: 'IA' }], p.firstServer, (v) => (p.firstServer = v))),
-    group(
-      'Controle',
-      seg([{ value: 'camera' as const, label: 'Câmera + raquete' }, { value: 'mouse' as const, label: 'Mouse' }], p.control, (v) => (p.control = v)),
-      calibrated ? 'Mouse: o toque é assistido e aparece assim no placar e no relatório.' : 'A câmera ainda não foi calibrada: ao começar com a câmera, a calibração abre antes. Mouse: o toque é assistido.',
+    pair(
+      group('Primeiro saque', seg([{ value: 'sorteio' as const, label: 'Sorteio' }, { value: 'eu' as const, label: 'Eu' }, { value: 'adversario' as const, label: 'IA' }], p.firstServer, (v) => (p.firstServer = v))),
+      group('Controle', seg([{ value: 'camera' as const, label: 'Câmera + raquete' }, { value: 'mouse' as const, label: 'Mouse' }], p.control, (v) => (p.control = v))),
+      controlNote,
     ),
+    camRow,
   );
-  const assistGroup = group('Assistência de contato (câmera)', seg([{ value: 'nenhuma' as const, label: 'Nenhuma' }, { value: 'leve' as const, label: 'Leve' }, { value: 'media' as const, label: 'Média' }, { value: 'alta' as const, label: 'Alta' }], p.assist, (v) => (p.assist = v)), assistNote);
-  body.append(assistGroup);
-  const sync = () => (assistGroup.style.display = p.control === 'camera' ? '' : 'none');
+  const sync = () => (camRow.style.display = p.control === 'camera' ? '' : 'none');
   body.addEventListener('click', () => queueMicrotask(sync));
   sync();
   return subScreen('Jogar', onBack, body, mainButton('COMEÇAR', '', () => onStart(p)));
@@ -206,6 +228,7 @@ export interface TrainingSetup {
   machine: MachineConfig;
   difficulty: Difficulty;
   control: ControlMode;
+  cameraMode: CameraMode;
 }
 
 export function trainingScreen(init: TrainingSetup, onBack: () => void, onStart: (t: TrainingSetup) => void): HTMLElement {
@@ -249,6 +272,13 @@ export function trainingScreen(init: TrainingSetup, onBack: () => void, onStart:
     rallyBox.style.display = t.mode === 'rally' ? '' : 'none';
     serveNote.style.display = t.mode === 'saque' ? '' : 'none';
   };
+  const modeGroup = cameraModeGroup(t.cameraMode, (v) => (t.cameraMode = v));
+  const camNote = h('div', { class: 'pair-note' }, CAMERA_MODE_SHORT);
+  const showCam = () => {
+    const cam = t.control === 'camera' ? '' : 'none';
+    modeGroup.style.display = cam;
+    camNote.style.display = cam;
+  };
   const body = h(
     'div',
     {},
@@ -270,9 +300,20 @@ export function trainingScreen(init: TrainingSetup, onBack: () => void, onStart:
     machineBox,
     rallyBox,
     serveNote,
-    group('Controle', seg([{ value: 'camera' as const, label: 'Câmera + raquete' }, { value: 'mouse' as const, label: 'Mouse' }], t.control, (v) => (t.control = v))),
+    pair(
+      group(
+        'Controle',
+        seg([{ value: 'camera' as const, label: 'Câmera + raquete' }, { value: 'mouse' as const, label: 'Mouse' }], t.control, (v) => {
+          t.control = v;
+          showCam();
+        }),
+      ),
+      modeGroup,
+      camNote,
+    ),
   );
   show();
+  showCam();
   return subScreen('Treino', onBack, body, mainButton('COMEÇAR', '', () => onStart(t)));
 }
 
@@ -354,8 +395,10 @@ export function reportScreen(m: MatchRecord, onBack: () => void, onAgain: (() =>
   body.append(cols);
   const notes: string[] = [];
   if (m.control === 'mouse') notes.push('Modo mouse: o toque e o tipo de golpe são assistidos. A velocidade e o efeito vêm da física do jogo.');
+  else if (m.cameraMode === '2d')
+    notes.push('Câmera 2D: o lado e a altura da raquete e a velocidade do golpe foram medidos pela câmera. A profundidade e o ângulo são automáticos e a direção da devolução é assistida, por isso os toques aparecem como assistidos.');
   else notes.push('Modo câmera: a posição da raquete e o tipo de golpe vêm da câmera. A profundidade é estimada (uma câmera só), por isso velocidade e efeito da bola são calculados pela física a partir do toque.');
-  if (r.assistedHits && m.control === 'camera') notes.push(`Assistência de contato "${m.assist}": ${r.assistedHits} devoluções tiveram a direção corrigida.`);
+  if (r.assistedHits && m.control === 'camera' && m.cameraMode !== '2d') notes.push(`Assistência de contato "${m.assist}": ${r.assistedHits} devoluções tiveram a direção corrigida.`);
   body.append(h('div', { class: 'card' }, h('h4', {}, 'Como medimos'), ...notes.map((n) => h('p', {}, n))));
   const actions = h('div', { style: 'display:flex;gap:14px' });
   if (onAgain) actions.append(mainButton(againLabel, '', onAgain));
@@ -477,7 +520,8 @@ export function settingsScreen(
     group('Mão dominante', seg([{ value: 'destro' as const, label: 'Destro' }, { value: 'canhoto' as const, label: 'Canhoto' }], s.handedness, (v) => set('handedness', v))),
     group('Câmera', camSel, cameras.length ? undefined : 'A lista de câmeras aparece depois que o navegador permite o uso da câmera (na calibração).'),
     group('Prévia da câmera na partida', seg([{ value: true, label: 'Mostrar' } as { value: boolean; label: string }, { value: false, label: 'Esconder' }].map((o) => ({ value: o.value ? 1 : 0, label: o.label })), s.cameraPreview ? 1 : 0, (v) => set('cameraPreview', v === 1))),
-    group('Alcance (salas pequenas)', slider('reach', 0.8, 1.8, 0.05, (v) => `${v.toFixed(2)}x`), 'Multiplica o seu movimento real. 1,00x = movimento real; acima disso, um passo curto cobre mais mesa.'),
+    cameraModeGroup(s.cameraMode, (v) => set('cameraMode', v), CAMERA_MODE_NOTE),
+    group('Alcance (salas pequenas)', slider('reach', 0.8, 1.8, 0.05, (v) => `${v.toFixed(2)}x`), 'Multiplica o seu movimento. No 3D, 1,00x = movimento real e acima disso um passo curto cobre mais mesa. No 2D, 1,00x já alcança as duas pontas da mesa com o braço.'),
     group('Assistência de contato (câmera)', seg([{ value: 'nenhuma' as const, label: 'Nenhuma' }, { value: 'leve' as const, label: 'Leve' }, { value: 'media' as const, label: 'Média' }, { value: 'alta' as const, label: 'Alta' }], s.assist, (v) => set('assist', v))),
     group('Rastro da bola', seg([{ value: 1, label: 'Ligado' }, { value: 0, label: 'Desligado' }], s.ballTrail ? 1 : 0, (v) => set('ballTrail', v === 1))),
     group('Volume geral', slider('volumeMaster', 0, 1, 0.05, pct)),

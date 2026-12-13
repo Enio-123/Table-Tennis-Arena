@@ -27,7 +27,21 @@ Unidades em metros, segundos e radianos. Origem no centro da mesa, no chão. +Z 
 | RenderingEngine | `rendering/` | Cena (piso neon, mesa, atleta MakeHuman em holograma azul com pegada clássica por IK), câmera em primeira pessoa, qualidade adaptável |
 | AudioEngine | `audio/AudioEngine.ts` | Sons sintetizados de quique, rede, raquete e interface (sem arquivos de áudio) |
 
-## Toque da raquete real (`game/drivers/CameraDriver.ts`)
+## Raquete pela câmera: 2D (padrão) e 3D (`game/drivers/CameraDriver.ts`)
+
+O `CameraDriver` tem dois modos (Configurações > Raquete pela câmera; o padrão é 2D).
+
+### 2D estável (`game/drivers/Pointer2D.ts`, `game/ShotModel.ts`)
+
+1. **Centralizar:** a raquete parada por meio segundo guarda o ponto da imagem (centro da lâmina fundido: borracha + mão + punho), a largura dos ombros na imagem e a altura do nariz. Esse ponto vira o meio da linha.
+2. **Mapa:** lado e altura no jogo = deslocamento na imagem x metros por unidade (largura real dos ombros pela sua altura ÷ largura na imagem) x 1,3 x alcance das Configurações. A escala acompanha devagar quem chega mais perto (só com o tronco de frente). Filtro de Kalman robusto por eixo (o mesmo do 3D), desenho suavizado em ~35 ms, preso ao limitador.
+3. **Profundidade automática:** plano 3 cm depois do limite (21 cm antes da linha branca); quando a bola não chega lá numa altura boa, o plano vem até o limite, nunca para dentro da mesa.
+4. **Ângulo automático:** a face virada para a mesa é a cor que a câmera vê (dois quadros seguidos para trocar; sem cor, pelo lado do corpo); o giro da lâmina vem do punho até o centro da lâmina na imagem.
+5. **Toque:** a bola cruza o plano dentro da elipse da lâmina + raio da bola + margem (5 cm + até 4 cm de assistência + até 2 cm pela confiança, perto dos 17 cm do mouse). Mesmas validações de tempo e confiança do 3D (raquete translúcida não bate). A física da raquete fica desligada.
+6. **Golpe:** pico de velocidade da raquete na imagem nos últimos 0,18 s dá o tipo (subindo = topspin, descendo = backspin, lado = lateral, rápido e alto = smash, parado = bloqueio) e a força; o `ShotModel` (o mesmo do mouse) resolve a saída para cair na mesa. Toque marcado como da câmera, com direção assistida.
+7. **Corpo e saque:** o corpo e a cabeça da câmera em primeira pessoa vêm do meio dos ombros e do nariz (o quadril pode estar fora da imagem); o gesto do saque é a mão livre subindo rápido, no mesmo mapa.
+
+### 3D (experimental)
 
 A cada passo de 240 Hz:
 1. A pose medida da raquete (sem previsão) mais o deslocamento da centralização vira o alvo, preso ao limitador (18 cm antes da linha branca do fundo, nunca dentro da mesa). A raquete desliza até o alvo em ~30 ms. Antes de centralizar ela fica no meio da linha, fora da mesa.
@@ -46,4 +60,4 @@ A cada passo de 240 Hz:
 
 ## Testes
 
-`npm test` roda os testes de núcleo, física, regras, IA, mouse, câmera (toque fundido com rastreador falso, máquina de bolas), visão (segmentação, corpo, raquete, golpes), salas e partida online completa com atraso, e armazenamento.
+`npm test` roda os testes de núcleo, física, regras, IA, mouse, câmera (toque fundido com rastreador falso, máquina de bolas), câmera 2D (mapa, centralização, face, golpe, máquina de bolas e saque com a câmera sintética, inclusive a 15 quadros/s colado na câmera sem o quadril na imagem), visão (segmentação, corpo, raquete, golpes), salas e partida online completa com atraso, e armazenamento.

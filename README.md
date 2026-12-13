@@ -16,13 +16,18 @@ Sem câmera dá para jogar tudo no **mouse** (o toque é assistido e isso aparec
 ## Como jogar com a câmera
 
 1. Menu > **Calibração** (12 passos, uns 2 minutos). Ela mede a câmera, a luz, o seu enquadramento, a sua distância, qual mão segura a raquete, as cores das duas faces (o detector de cor é treinado com o seu quarto: não precisa esconder a raquete nem trocar de roupa), o tamanho da raquete e a sua pegada, a sua área de jogo e a altura da mesa, e termina com um teste de golpes no ar. Passos obrigatórios só aprovam com medidas reais; a cor nunca reprova sozinha, porque a raquete também é seguida pela mão.
-2. Menu > **Jogar** > Controle: **Câmera + raquete**.
+2. Menu > **Jogar** (ou **Treino**) > Controle: **Câmera + raquete**. Em **Raquete pela câmera**, o padrão é **2D estável** (veja abaixo).
 3. A raquete começa no meio da linha de fundo, fora da mesa. Segure a raquete parada na sua frente por meio segundo: essa posição vira o meio da linha e a partida começa (tecla **C** ou **Centralizar raquete** na pausa centraliza de novo). Para frente ela para antes da linha branca e nunca entra na mesa.
-4. A raquete virtual segue a sua, com o atraso da câmera (~0,1 s): bata um pouquinho antes. A raquete que aparece é a que bate na bola; o toque acontece quando a bola passa pela lâmina, e a saída vem da física, com a velocidade e o ângulo medidos. Raquete translúcida = rastreamento fraco naquele instante, ela não bate.
+4. A raquete virtual segue a sua, com o atraso da câmera (~0,1 s): bata um pouquinho antes. A raquete que aparece é a que bate na bola. Raquete translúcida = rastreamento fraco naquele instante, ela não bate.
 5. **Saque:** jogue a bola para cima com a mão livre (ou aperte espaço) e bata na descida.
-6. O canto da tela mostra câmera, corpo e raquete (verde/amarelo/vermelho) e avisa quando o rastreamento falha. A miniatura da câmera pode ser desligada em Configurações.
+6. O canto da tela mostra câmera, corpo e raquete (verde/amarelo/vermelho) e avisa quando o rastreamento falha (inclusive quando a câmera manda poucos quadros por falta de luz). A miniatura da câmera pode ser desligada em Configurações.
 
-A **assistência** (Configurações) é opcional: aumenta a tolerância do toque e corrige a direção da devolução. Todo toque assistido fica marcado no HUD e no relatório.
+### 2D estável (padrão desde a 1.3) ou 3D
+
+- **2D estável:** a raquete do jogo segue a sua raquete **na tela**, para os lados e para cima, como o mouse: é o que uma webcam mede bem. A profundidade é automática (logo antes do limite) e o ângulo também (a face virada para a mesa é a cor que a câmera vê; o giro vem do cabo). A força e o efeito vêm do seu movimento medido: subindo rápido = topspin, descendo = backspin, para o lado = efeito lateral, parado = bloqueio. O toque acontece quando a bola passa pela raquete (com uma margem parecida com a do mouse) e a direção da devolução é assistida; isso aparece no HUD e no relatório. Funciona jogando perto da câmera, sem o quadril na imagem, e com webcam de 15 quadros por segundo.
+- **3D (experimental):** tenta medir também a distância e a inclinação da raquete e deixa a física decidir a saída. Uma webcam erra muito nessas duas medidas, então use só com boa luz, corpo inteiro na imagem e câmera de 30 quadros por segundo.
+
+A **assistência** (Configurações) é opcional. No 2D ela deixa a devolução mais precisa; no 3D aumenta a tolerância do toque e corrige a direção. Todo toque assistido fica marcado no HUD e no relatório.
 
 ## Controles
 

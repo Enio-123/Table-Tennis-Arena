@@ -15,14 +15,19 @@ import type { TrackState } from '../../vision/VisionSystem';
 import type { TrackingSample, StrokeSample } from '../../analysis/PerformanceAnalyzer';
 import type { TrackingStatus } from '../../ui/Hud';
 import { drawPreview } from '../../ui/preview';
+import { Pointer2D } from './Pointer2D';
+import { returnShot, serveShot, strokeFromMotion } from '../ShotModel';
 
 /** O que o driver usa do sistema de visão (o VisionSystem cumpre; os testes usam um falso). */
 export interface TrackingSource {
   paddle: { state: PaddleState | null; poseAt(now: number): PaddlePose | null; velocityAt?(now: number): THREE.Vector3 | null };
   human: { state: BodyState | null };
   motion: { tossAt: number };
-  profile: { paddleWrist: 15 | 16 };
-  camera: { state: string; video: HTMLVideoElement | null; error?: string | null };
+  profile: { paddleWrist: 15 | 16; heightCm?: number; forehand?: 'red' | 'black' };
+  /** Alcance escolhido nas Configurações (multiplica o movimento). */
+  reach?: number;
+  /** fps = quadros que a própria câmera entrega (antes da análise). */
+  camera: { state: string; video: HTMLVideoElement | null; error?: string | null; fps?: number };
   workerState: string;
   workerError: string | null;
   processedFps: number;
@@ -58,6 +63,36 @@ export function clampToLimits(p: THREE.Vector3): THREE.Vector3 {
   p.y = THREE.MathUtils.clamp(p.y, L.yMin, L.yMax);
   p.z = THREE.MathUtils.clamp(p.z, L.zMin, L.zMax);
   return p;
+}
+
+/**
+ * Modos da raquete pela câmera:
+ * - '2d': a raquete segue a raquete de verdade na imagem (lado e altura), com
+ *   profundidade automática pouco antes do limite e o golpe guiado (como o
+ *   mouse), com força e efeito do movimento medido. Funciona com webcam comum.
+ * - '3d': tenta medir também profundidade e inclinação (experimental).
+ */
+export type CameraMode = '2d' | '3d';
+
+/** Modo 2D: plano onde a raquete fica, entre o limite e o meio da linha de começo. */
+export const PLANE_2D = PADDLE_LIMITS.zMin + 0.03;
+/** Modo 2D: suavização do desenho entre as imagens da câmera (s). */
+const TAU_2D = 0.035;
+/** Meia largura e meia altura da lâmina (m). */
+const BLADE_HW = 0.075;
+const BLADE_HH = 0.08;
+/**
+ * Modo 2D: o lado e a altura escolhidos pelo jogador valem 1,3x (perto da
+ * câmera não dá para dar passos: o braço sozinho alcança as duas pontas da mesa).
+ */
+export const GAIN_2D = 1.3;
+
+/**
+ * Tolerância de contato do modo 2D (m), somada à lâmina e à bola: parecida com
+ * a do mouse (0,17 m), porque a imagem da câmera chega ~0,1 s atrasada.
+ */
+export function contactMargin2d(assist: number, confidence: number): number {
+  return 0.05 + THREE.MathUtils.clamp(assist, 0, 1) * 0.04 + (1 - THREE.MathUtils.clamp(confidence, 0, 1)) * 0.02;
 }
 
 /** Raquete parada por este tempo (s) para centralizar. */
@@ -170,6 +205,11 @@ export class CameraDriver implements PaddleDriver {
   assist = 0;
   /** Peso da inclinação medida (testes podem mudar). */
   orientTrust = ORIENT_TRUST;
+  /** Modo 2D (null no modo 3D). */
+  readonly p2: Pointer2D | null;
+  private plane2 = PLANE_2D;
+  private prevBall2: THREE.Vector3 | null = null;
+  private rngState = 0x2d2d2d;
   /** A face vermelha está virada para a mesa (forehand de quem segura com a vermelha na frente). */
   private redToTable = true;
   private anchor: { wall: number; game: number } | null = null;
@@ -212,13 +252,35 @@ export class CameraDriver implements PaddleDriver {
       clock?: () => number;
       /** Centraliza no começo (padrão). Desligado = coordenadas medidas, sem deslocamento (testes). */
       autoCenter?: boolean;
+      /** '2d' (padrão do jogo) ou '3d'. Sem valor = '3d' (testes antigos). */
+      mode?: CameraMode;
     },
   ) {
     src.listeners.add(this.onTrack);
+    // No 2D o alcance da calibração (passos numa sala pequena) não entra: o braço já cobre a mesa.
+    this.p2 = opts.mode === '2d' ? new Pointer2D(PADDLE_HOME, () => this.src.profile, () => GAIN_2D * (this.src.reach ?? 1)) : null;
+    if (this.p2) this.center.z = PLANE_2D;
     if (opts.autoCenter === false) {
       this.recentering = null;
       this.snapNext = true;
     }
+  }
+
+  /** Modo da raquete. */
+  get mode(): CameraMode {
+    return this.p2 ? '2d' : '3d';
+  }
+
+  private gauss(): number {
+    const next = () => {
+      this.rngState = (this.rngState + 0x6d2b79f5) >>> 0;
+      let t = this.rngState;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const u = Math.max(1e-9, next());
+    return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * next());
   }
 
   private get fh(): number {
@@ -243,6 +305,7 @@ export class CameraDriver implements PaddleDriver {
   // ------------------------------------------------------------------ física
 
   step(body: PaddleBody, ctx: DriverContext, dt: number): ScriptedHit | null {
+    if (this.p2) return this.step2d(this.p2, body, ctx, dt);
     const ps = this.src.paddle.state;
     const wall1 = this.wallFor(ctx.time + dt);
     const pose = ps && ps.present && !this.recentering ? this.src.paddle.poseAt(wall1) : null;
@@ -286,11 +349,130 @@ export class CameraDriver implements PaddleDriver {
     return this.fusedContact(body, ctx, dt);
   }
 
+  // ------------------------------------------------------------------ modo 2D
+
+  /**
+   * Modo 2D: a raquete vai para onde a raquete de verdade está na imagem (lado
+   * e altura), no plano de batida. A física não toca a bola sozinha: o toque é
+   * decidido aqui, como no mouse (a bola passa pelo plano dentro da lâmina).
+   */
+  private step2d(p2: Pointer2D, body: PaddleBody, ctx: DriverContext, dt: number): ScriptedHit | null {
+    const ps = this.src.paddle.state;
+    const wall1 = this.wallFor(ctx.time + dt);
+    body.center0.copy(this.center);
+    body.normal0.copy(this.normal);
+    const live = !!ps?.present && !!p2.ref && !this.recentering;
+    let conf = 0;
+    const age = ps ? Math.max(0, wall1 - ps.t) : 1;
+    if (live && ps) {
+      const L = PADDLE_LIMITS;
+      const tx = THREE.MathUtils.clamp(p2.pos.x, L.xMin, L.xMax);
+      const ty = THREE.MathUtils.clamp(p2.pos.y, L.yMin, L.yMax);
+      if (this.snapNext) {
+        this.center.x = tx;
+        this.center.y = ty;
+        this.snapNext = false;
+      }
+      const tau = wall1 < this.blendUntil ? RECENTER_BLEND_TAU : TAU_2D;
+      const k = 1 - Math.exp(-dt / tau);
+      this.center.x += (tx - this.center.x) * k;
+      this.center.y += (ty - this.center.y) * k;
+      this.vel.set(p2.vel.x, p2.vel.y, 0);
+      conf = ps.confidence;
+    } else {
+      if (this.recentering) {
+        const k = 1 - Math.exp(-dt / RECENTER_BLEND_TAU);
+        this.center.x += (PADDLE_HOME.x - this.center.x) * k;
+        this.center.y += (PADDLE_HOME.y - this.center.y) * k;
+      }
+      this.vel.multiplyScalar(0.9);
+    }
+    this.center.z += (this.plane2 - this.center.z) * (1 - Math.exp(-dt / 0.08));
+    // Face virada para a mesa = a cor que a câmera vê; um pouco aberta, como quem bate.
+    const nFace = new THREE.Vector3(0, 0.12, -1).normalize();
+    const nRed = p2.faceToTable === 'red' ? nFace : nFace.negate();
+    if (this.normal.dot(nRed) < -0.2) this.normal.copy(nRed);
+    else this.normal.lerp(nRed, 1 - Math.exp(-dt / ORIENT_TAU)).normalize();
+    this.up.copy(p2.up);
+    this.canHit = live && conf >= MIN_CONTACT_CONFIDENCE && age <= MAX_SAMPLE_AGE;
+    // A física não decide o toque no modo 2D (confiança 0 para ela).
+    body.confidence = 0;
+    body.sampleAge = age;
+    body.center1.copy(this.center);
+    body.normal1.copy(this.normal);
+    body.up.copy(this.up);
+    body.velocity.copy(this.vel);
+    const hit = this.canHit ? this.contact2d(p2, ctx, conf) : null;
+    this.prevBall2 = ctx.ballInPlay ? ctx.ball.p.clone() : null;
+    return hit;
+  }
+
+  /** Toque no modo 2D: lado e altura medidos, profundidade automática, golpe guiado. */
+  private contact2d(p2: Pointer2D, ctx: DriverContext, conf: number): ScriptedHit | null {
+    const b = ctx.ball;
+    if (!ctx.ballInPlay || ctx.time - this.lastHitTime < HIT_COOLDOWN) return null;
+    const r = BALL_RADIUS;
+    const margin = contactMargin2d(this.assist, conf);
+    const inside = (p: THREE.Vector3, extra = 0) => {
+      const ex = (p.x - this.center.x) / (BLADE_HW + r + margin + extra);
+      const ey = (p.y - this.center.y) / (BLADE_HH + r + margin + extra);
+      return ex * ex + ey * ey <= 1;
+    };
+    const sampleT = this.src.paddle.state?.t ?? 0;
+    const sw = p2.swing(sampleT);
+    // Menos assistência = mais erro natural na direção.
+    const errScale = 1.4 - 0.8 * THREE.MathUtils.clamp(this.assist, 0, 1);
+    if (ctx.serving) {
+      // Saque: a bola descendo encontra a raquete (como no mouse).
+      if (b.v.y >= -0.05 || b.p.y > this.center.y + 0.03 || !inside(b.p, 0.03)) return null;
+      const { kind } = strokeFromMotion(sw.x, sw.y, b.p.y);
+      const shot = serveShot({ ball: b.p, paddleX: this.center.x, velX: sw.x, speed2d: sw.length(), kind, gauss: () => this.gauss(), predictor: this.predictor, solver: this.solver, errScale });
+      if (!shot) return null;
+      this.lastHitTime = ctx.time;
+      const offCenter = Math.hypot((b.p.x - this.center.x) / BLADE_HW, (b.p.y - this.center.y) / BLADE_HH);
+      this.lastContact = { time: ctx.time, margin, offCenter, tolerant: offCenter > 1, assist: 1, edge: false };
+      return { velocity: shot.velocity, spin: shot.spin, point: b.p.clone(), face: p2.faceToTable, kind: 'serve', spinKind: shot.kind, offCenter, tracked: true, assist: 1 };
+    }
+    if (!ctx.receiving || b.v.z <= 0 || !this.prevBall2) return null;
+    const z = this.center.z;
+    const prev = this.prevBall2;
+    if (!(prev.z < z && b.p.z >= z)) return null;
+    const t = (z - prev.z) / Math.max(1e-6, b.p.z - prev.z);
+    const at = prev.clone().lerp(b.p, t);
+    if (!inside(at)) return null;
+    const { kind, power } = strokeFromMotion(sw.x, sw.y, at.y);
+    const { velocity, spin } = returnShot({ at, paddleX: this.center.x, velX: sw.x, kind, power, gauss: () => this.gauss(), solver: this.solver, errScale });
+    this.lastHitTime = ctx.time;
+    const offCenter = Math.hypot((at.x - this.center.x) / BLADE_HW, (at.y - this.center.y) / BLADE_HH);
+    this.lastContact = { time: ctx.time, margin, offCenter, tolerant: offCenter > 1, assist: 1, edge: false };
+    return { velocity, spin, point: at, face: p2.faceToTable, kind, spinKind: kind, offCenter, tracked: true, assist: 1 };
+  }
+
+  /**
+   * Profundidade automática do modo 2D: o plano de batida fica pouco antes do
+   * limite; se a bola não chega lá numa altura boa, ele vem até o limite (nunca
+   * para dentro da mesa).
+   */
+  onOpponentHit(ball: BallState, _time: number, isServe: boolean): void {
+    if (!this.p2) return;
+    this.prevBall2 = null;
+    const pred = this.predictor.run(ball, 2.4, isServe ? 3 : 2, 2);
+    const bounce = pred.events.find((e) => e.type === 'table' && e.side === 'near');
+    let z = PLANE_2D;
+    if (bounce) {
+      const after = pred.samples.filter((s) => s.t > bounce.time);
+      const ok = after.some((s) => s.p.z >= PLANE_2D && s.p.y > 0.8);
+      if (!ok) z = PADDLE_LIMITS.zMin;
+    }
+    this.plane2 = z;
+  }
+
   // ------------------------------------------------------------------ centralizar
 
   /** Começa a centralizar de novo (tecla C ou botão da pausa). */
   recenter(): void {
     this.recentering = { since: -1, sum: new THREE.Vector3(), n: 0 };
+    this.p2?.startRecenter();
   }
 
   /** Já centralizou (a partida pode começar). */
@@ -437,6 +619,11 @@ export class CameraDriver implements PaddleDriver {
   holdPosition(): THREE.Vector3 {
     const b = this.src.human.state;
     const zMin = PADDLE_LIMITS.zMin + 0.05;
+    if (this.p2) {
+      const f = this.p2.free;
+      if (f && this.p2.ref && !this.recentering) return new THREE.Vector3(THREE.MathUtils.clamp(f.p.x, -0.76, 0.76), THREE.MathUtils.clamp(f.p.y, 0.8, 1.5), zMin);
+      return new THREE.Vector3(-0.2 * this.fh, 0.98, zMin);
+    }
     if (b?.present && !this.recentering) {
       const w = b.freeWrist.clone().add(this.offset);
       return new THREE.Vector3(THREE.MathUtils.clamp(w.x, -0.76, 0.76), THREE.MathUtils.clamp(w.y, 0.8, 1.5), THREE.MathUtils.clamp(w.z, zMin, PADDLE_LIMITS.zMax - 0.1));
@@ -448,6 +635,8 @@ export class CameraDriver implements PaddleDriver {
     this.tossWanted = null;
     this.pointStart = time;
     this.lastHitTime = -10;
+    this.plane2 = PLANE_2D;
+    this.prevBall2 = null;
   }
 
   // ------------------------------------------------------------------ desenho
@@ -463,6 +652,7 @@ export class CameraDriver implements PaddleDriver {
 
   bodyPosition(): { x: number; z: number } | null {
     const b = this.src.human.state;
+    if (this.p2) return b?.present && this.p2.bodyX !== null ? { x: this.p2.bodyX, z: 1.9 } : null;
     return b?.present ? { x: b.hips.x + this.offset.x, z: b.hips.z + this.offset.z } : null;
   }
 
@@ -470,6 +660,7 @@ export class CameraDriver implements PaddleDriver {
   headOffset(): { x: number; y: number } | null {
     const b = this.src.human.state;
     if (!b?.present) return null;
+    if (this.p2) return this.p2.bodyX === null ? null : { x: this.p2.bodyX * 0.9, y: -this.p2.crouch };
     if (this.headBase === null) this.headBase = b.head.y;
     this.headBase += (b.head.y - this.headBase) * 0.002;
     return { x: (b.head.x + this.offset.x) * 0.9, y: b.head.y - this.headBase };
@@ -479,7 +670,20 @@ export class CameraDriver implements PaddleDriver {
 
   private onTrack = (st: TrackState): void => {
     const body = st.body, ps = st.paddle;
-    if (this.recentering) this.collectRecenter(ps, st.result.t / 1000);
+    if (this.p2) {
+      const now = st.result.t / 1000;
+      if (!this.recentering && !this.p2.ref && ps?.present && ps.img && body?.present) {
+        // Sem centralização (testes): a primeira posição medida vira o meio da linha.
+        this.p2.ref = { cx: ps.img.x, cy: ps.img.y, s: Math.max(0.02, body.img.shoulderW), aspect: body.img.aspect ?? 9 / 16, noseY: body.img.noseY };
+      }
+      if (this.recentering) {
+        if (this.p2.collectRecenter(ps, body, now, MIN_CONTACT_CONFIDENCE)) {
+          this.recentering = null;
+          this.blendUntil = this.clock() + 0.4;
+        }
+      }
+      if (!this.recentering) this.p2.update(ps, body, this.src.profile);
+    } else if (this.recentering) this.collectRecenter(ps, st.result.t / 1000);
     this.pendingSamples.push({
       t: st.result.t / 1000,
       body: !!body?.present,
@@ -493,8 +697,24 @@ export class CameraDriver implements PaddleDriver {
       this.pendingStrokes.push({ label: st.stroke.label, confidence: st.stroke.confidence, swingSpeed: st.stroke.peakSpeed, source: 'medido' });
       if (this.pendingStrokes.length > 200) this.pendingStrokes.shift();
     }
-    this.detectToss(body);
+    if (this.p2) this.detectToss2d();
+    else this.detectToss(body);
   };
+
+  /** Gesto do saque no modo 2D: a mão livre sobe rápido pelo menos 7 cm (medido na imagem). */
+  private detectToss2d(): void {
+    const f = this.p2?.free;
+    if (!f) return;
+    this.freeHist.push({ t: f.t, y: f.p.y });
+    while (this.freeHist.length > 2 && f.t - this.freeHist[0].t > TOSS_WINDOW) this.freeHist.shift();
+    if (this.clock() - this.lastTossPoll > 0.2 || this.tossWanted) return;
+    const low = Math.min(...this.freeHist.map((s) => s.y));
+    if (f.p.y - low >= TOSS_RISE && f.v.y > TOSS_HAND_SPEED) {
+      const vy = THREE.MathUtils.clamp(f.v.y * 1.4, 2.0, 3.4);
+      this.tossWanted = new THREE.Vector3(THREE.MathUtils.clamp(f.v.x * 0.15, -0.25, 0.25), vy, 0.05);
+      this.freeHist = [];
+    }
+  }
 
   status(): TrackingStatus {
     const s = this.src;
@@ -520,7 +740,10 @@ export class CameraDriver implements PaddleDriver {
         ps.source === 'braço' || ps.source === 'cor+braço'
           ? 'Raquete com pouca confiança: só o braço aparece, mostre a mão da raquete para a câmera'
           : 'Raquete com pouca confiança: mais luz na sua frente e a mão da raquete visível';
-    else if (fps > 0 && fps < 15) message = `Câmera lenta (${Math.round(fps)} quadros/s): golpes rápidos ficam borrados`;
+    else if ((s.camera.fps ?? 0) > 0 && (s.camera.fps ?? 0) < 20)
+      // Webcam com pouca luz alonga cada foto: menos quadros e golpe borrado (o jogo não muda isso).
+      message = `Câmera mandando só ${Math.round(s.camera.fps ?? 0)} quadros/s (pouca luz): acenda a luz ou fique de frente para uma janela`;
+    else if (fps > 0 && fps < 15) message = `Análise lenta (${Math.round(fps)} quadros/s): feche programas pesados ou use Gráficos Baixa`;
     return { camera, body: bodySt, paddle: paddleSt, fps, latencyMs: lat, message };
   }
 

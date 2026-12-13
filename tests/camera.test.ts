@@ -210,8 +210,12 @@ describe('Raquete real: toque visão + física', () => {
     expect(d.status().message).toContain('pouca confiança');
     expect(d.status().paddle).toBe('bad');
     tracker.paddle.state!.confidence = 0.9;
+    // A câmera entrega poucos quadros (pouca luz) ou a análise não dá conta: avisos diferentes.
+    (tracker.camera as { fps?: number }).fps = 14;
+    expect(d.status().message).toContain('Câmera mandando só 14 quadros/s (pouca luz)');
+    (tracker.camera as { fps?: number }).fps = 30;
     tracker.processedFps = 9;
-    expect(d.status().message).toContain('Câmera lenta (9 quadros/s)');
+    expect(d.status().message).toContain('Análise lenta (9 quadros/s)');
     d.failure = 'permissão negada';
     expect(d.status().message).toBe('Câmera indisponível: permissão negada');
     expect(d.status().camera).toBe('bad');

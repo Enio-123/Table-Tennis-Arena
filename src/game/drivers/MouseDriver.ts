@@ -1,17 +1,16 @@
 import * as THREE from 'three';
 import type { BallState, PaddleBody } from '../../physics/PhysicsEngine';
 import type { Predictor } from '../../ai/Predictor';
-import { ShotSolver, spinFor } from '../../ai/ShotSolver';
+import { ShotSolver } from '../../ai/ShotSolver';
 import type { SpinKind } from '../../ai/PlayerModel';
 import type { PaddlePose } from '../../ai/StrokeAnimator';
-import { solveServe } from '../Assist';
+import { returnShot, serveShot, strokeFromMotion } from '../ShotModel';
 import type { DriverContext, PaddleDriver, ScriptedHit, StrokeLabel } from '../types';
 import type { Player } from '../Referee';
 
 /** Plano padrão de contato do modo mouse (pouco atrás da linha de fundo). */
 export const MOUSE_PLANE_Z = 1.35;
 const CONTACT_RADIUS = 0.17;
-const BASE_SPEED: Record<SpinKind, number> = { block: 5.5, flat: 8, topspin: 10, backspin: 6.5, sidespin: 8.5, smash: 14 };
 
 /**
  * Raquete controlada pelo mouse (ou toque). Não é rastreamento real: o toque
@@ -148,15 +147,7 @@ export class MouseDriver implements PaddleDriver {
   }
 
   private strokeFromMotion(ballY: number): { kind: SpinKind; power: number } {
-    const vy = this.vel.y, vx = this.vel.x;
-    const speed = Math.hypot(vx, vy);
-    let kind: SpinKind = 'flat';
-    if (vy > 2.5 && ballY > 1.02) kind = 'smash';
-    else if (vy > 0.9 && vy >= Math.abs(vx) * 0.7) kind = 'topspin';
-    else if (vy < -0.8 && -vy >= Math.abs(vx) * 0.7) kind = 'backspin';
-    else if (Math.abs(vx) > 1.4) kind = 'sidespin';
-    else if (speed < 0.4) kind = 'block';
-    return { kind, power: THREE.MathUtils.clamp(0.85 + speed * 0.08, 0.85, 1.25) };
+    return strokeFromMotion(this.vel.x, this.vel.y, ballY);
   }
 
   private tryReturn(ctx: DriverContext): ScriptedHit | null {
@@ -168,19 +159,7 @@ export class MouseDriver implements PaddleDriver {
     this.lastCross = { ball: at.clone(), paddle: this.pos.clone() };
     if (Math.abs(at.x - this.pos.x) > CONTACT_RADIUS || Math.abs(at.y - this.pos.y) > CONTACT_RADIUS) return null;
     const { kind, power } = this.strokeFromMotion(at.y);
-    const speed = BASE_SPEED[kind] * power;
-    // Mira: raquete à direita da bola manda a bola para a esquerda (face angulada) + movimento lateral.
-    const tx = THREE.MathUtils.clamp(-(this.pos.x - at.x) * 3.2 + this.vel.x * 0.12 + at.x * 0.25, -0.62, 0.62);
-    const depth = THREE.MathUtils.clamp((speed - 5) / 9, 0, 1);
-    const target = new THREE.Vector3(tx, 0.76, -(0.42 + depth * 0.78));
-    const err = 0.035 + (speed / 14) * 0.1;
-    target.x += this.gauss() * err;
-    target.z += this.gauss() * err;
-    const dir = Math.sign(this.vel.x) || 1;
-    const spin = spinFor(kind, -1, 0.95);
-    if (kind === 'sidespin') spin.y *= dir;
-    const sol = this.solver.solve({ from: at, target, spin, speed, netClearance: kind === 'smash' ? 0.02 : 0.04 });
-    const velocity = sol ? sol.velocity : new THREE.Vector3(0, 0.6, -speed * 0.8);
+    const { velocity, spin } = returnShot({ at, paddleX: this.pos.x, velX: this.vel.x, kind, power, gauss: () => this.gauss(), solver: this.solver });
     const face: 'red' | 'black' = at.x - this.bodyX >= 0 === (this.fhSign() > 0) ? 'red' : 'black';
     this.swing = { t0: ctx.time, kind, dir: velocity.clone().normalize(), face };
     return { velocity, spin, point: at, face, kind, spinKind: kind, offCenter: Math.hypot(at.x - this.pos.x, at.y - this.pos.y) };
@@ -192,15 +171,9 @@ export class MouseDriver implements PaddleDriver {
     if (b.p.y > this.pos.y + 0.03) return null;
     if (Math.abs(b.p.x - this.pos.x) > CONTACT_RADIUS + 0.05 || Math.abs(b.p.y - this.pos.y) > CONTACT_RADIUS + 0.05) return null;
     const { kind } = this.strokeFromMotion(b.p.y);
-    const serveKind: SpinKind = kind === 'smash' ? 'topspin' : kind === 'block' ? 'flat' : kind;
-    const long = Math.hypot(this.vel.x, this.vel.y) > 1.6;
-    const target2 = new THREE.Vector3(THREE.MathUtils.clamp(this.pos.x * 0.7, -0.55, 0.55), 0.76, long ? -1.12 : -0.52);
-    target2.x += this.gauss() * 0.05;
-    target2.z += this.gauss() * 0.05;
-    const spin = spinFor(serveKind, -1, 0.8);
-    if (serveKind === 'sidespin') spin.y *= Math.sign(this.vel.x) || 1;
-    const v = solveServe(b.p.clone(), target2, spin, this.predictor, this.solver);
-    if (!v) return null;
+    const shot = serveShot({ ball: b.p, paddleX: this.pos.x, velX: this.vel.x, speed2d: Math.hypot(this.vel.x, this.vel.y), kind, gauss: () => this.gauss(), predictor: this.predictor, solver: this.solver });
+    if (!shot) return null;
+    const { velocity: v, spin, kind: serveKind } = shot;
     this.swing = { t0: ctx.time, kind: 'serve', dir: v.clone().normalize(), face: 'red' };
     return { velocity: v, spin, point: b.p.clone(), face: 'red', kind: 'serve', spinKind: serveKind, offCenter: 0 };
   }

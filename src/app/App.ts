@@ -31,7 +31,7 @@ import type { Player } from '../game/Referee';
 import type { Room, StartInfo } from '../net/Room';
 import type { OnlineChoice } from '../ui/roomsScreen';
 
-export const VERSION = 'v1.2';
+export const VERSION = 'v1.3';
 
 /** Pontos de extensão: câmera/calibração e salas online entram aqui. */
 export interface AppModules {
@@ -78,8 +78,8 @@ export class App {
     const s = this.settings.get();
     this.applySettings(s);
     this.settings.onChange((v) => this.applySettings(v));
-    this.lastPlay = { difficulty: s.difficulty, bestOf: s.bestOf, firstServer: 'sorteio', control: s.control, assist: s.assist };
-    this.lastTraining = { mode: 'maquina', machine: { spin: 'topspin', speed: 'media', placement: 'aleatorio' }, difficulty: s.difficulty, control: s.control };
+    this.lastPlay = { difficulty: s.difficulty, bestOf: s.bestOf, firstServer: 'sorteio', control: s.control, assist: s.assist, cameraMode: s.cameraMode };
+    this.lastTraining = { mode: 'maquina', machine: { spin: 'topspin', speed: 'media', placement: 'aleatorio' }, difficulty: s.difficulty, control: s.control, cameraMode: s.cameraMode };
     this.onlineChoice = { control: s.control, assist: s.assist, bestOf: s.bestOf, first: 'sorteio' };
     this.loop = new FixedLoop({
       dt: FIXED_DT,
@@ -211,6 +211,8 @@ export class App {
             this.settings.set('bestOf', p.bestOf);
             this.settings.set('control', p.control);
             this.settings.set('assist', p.assist);
+            this.settings.set('cameraMode', p.cameraMode);
+            this.lastTraining = { ...this.lastTraining, cameraMode: p.cameraMode };
             const first: Player = p.firstServer === 'eu' ? 'near' : p.firstServer === 'adversario' ? 'far' : Math.random() < 0.5 ? 'near' : 'far';
             this.startSession({ kind: 'ia', control: p.control, difficulty: p.difficulty, bestOf: p.bestOf, firstServer: first, assist: p.assist });
           }),
@@ -221,6 +223,8 @@ export class App {
           trainingScreen(this.lastTraining, back, (t) => {
             this.lastTraining = t;
             this.settings.set('control', t.control);
+            this.settings.set('cameraMode', t.cameraMode);
+            this.lastPlay = { ...this.lastPlay, cameraMode: t.cameraMode };
             const kind = t.mode === 'maquina' ? 'maquina' : t.mode === 'saque' ? 'saque' : 'rally';
             this.startSession({ kind, control: t.control, difficulty: t.difficulty, bestOf: 1, firstServer: 'near', machine: t.machine, assist: this.settings.get().assist });
           }),
@@ -275,7 +279,15 @@ export class App {
 
   async showSettings(): Promise<void> {
     const cams = (await this.modules?.listCameras().catch(() => [])) ?? [];
-    this.mount(settingsScreen(this.settings.get(), cams, () => this.showMenu(), (k, v) => this.settings.set(k, v)));
+    this.mount(
+      settingsScreen(this.settings.get(), cams, () => this.showMenu(), (k, v) => {
+        this.settings.set(k, v);
+        // As telas Jogar e Treino abrem com o que foi escolhido aqui.
+        const s = this.settings.get();
+        this.lastPlay = { ...this.lastPlay, control: s.control, assist: s.assist, cameraMode: s.cameraMode };
+        this.lastTraining = { ...this.lastTraining, control: s.control, cameraMode: s.cameraMode };
+      }),
+    );
   }
 
   // ------------------------------------------------------------ Partida

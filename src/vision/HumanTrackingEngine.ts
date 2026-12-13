@@ -38,6 +38,13 @@ export interface BodyState {
     paddleWrist: Lm;
     /** O punho da raquete veio da mão (mais preciso que o do corpo). */
     wristFromHand: boolean;
+    /** Meio dos ombros na imagem (filtrado): a referência do modo 2D, sempre visível mesmo de perto. */
+    shoulderX: number;
+    shoulderY: number;
+    /** Altura / largura da imagem. */
+    aspect: number;
+    /** Tronco de frente para a câmera (a largura dos ombros vale como escala). */
+    facing: boolean;
   };
 }
 
@@ -108,6 +115,8 @@ export class HumanTrackingEngine {
   private hipXF = new OneEuro(1.5, 4.0);
   private hipYF = new OneEuro(1.5, 4.0);
   private shoulderF = new OneEuro(0.8, 4.0);
+  private shoulderXF = new OneEuro(1.5, 4.0);
+  private shoulderYF = new OneEuro(1.5, 4.0);
   private scaleF = new OneEuro(0.8, 2.0);
   /**
    * Conversão da escala do tronco para a distância da calibração, aprendida
@@ -140,6 +149,8 @@ export class HumanTrackingEngine {
     const key = [P.lShoulder, P.rShoulder, P.lHip, P.rHip, P.lWrist, P.rWrist];
     const visible = key.filter((i) => vis(i) > 0.5).length / key.length;
     const shoulderW = this.shoulderF.filter(Math.hypot(im[P.lShoulder].x - im[P.rShoulder].x, (im[P.lShoulder].y - im[P.rShoulder].y) * (r.height / r.width)), t);
+    const shoulderX = this.shoulderXF.filter((im[P.lShoulder].x + im[P.rShoulder].x) / 2, t);
+    const shoulderY = this.shoulderYF.filter((im[P.lShoulder].y + im[P.rShoulder].y) / 2, t);
     const hipX = this.hipXF.filter((im[P.lHip].x + im[P.rHip].x) / 2, t);
     const hipY = this.hipYF.filter((im[P.lHip].y + im[P.rHip].y) / 2, t);
     const inFrame = key.every((i) => im[i].x > 0.02 && im[i].x < 0.98 && im[i].y > 0.02 && im[i].y < 0.98);
@@ -152,7 +163,8 @@ export class HumanTrackingEngine {
       this.kFor = { d0: prof.d0, shoulder0: prof.shoulder0 };
       this.kBuf = [];
     }
-    if (sF > 0 && facingCamera(w) && visible >= 0.66) {
+    const facing = facingCamera(w);
+    if (sF > 0 && facing && visible >= 0.66) {
       this.kBuf.push(byShoulder / sF);
       if (this.kBuf.length > 45) this.kBuf.shift();
     }
@@ -202,7 +214,7 @@ export class HumanTrackingEngine {
       paddleElbow: rel(pw === 16 ? P.rElbow : P.lElbow),
       freeWrist: free,
       freeWristVel: freeVel,
-      img: { shoulderW, hipX, hipY, noseY: im[P.nose].y, wristL: im[P.lWrist], wristR: im[P.rWrist], visible, inFrame, paddleWrist: paddleWristImg, wristFromHand },
+      img: { shoulderW, hipX, hipY, noseY: im[P.nose].y, wristL: im[P.lWrist], wristR: im[P.rWrist], visible, inFrame, paddleWrist: paddleWristImg, wristFromHand, shoulderX, shoulderY, aspect, facing },
     };
     return this.state;
   }
@@ -212,6 +224,8 @@ export class HumanTrackingEngine {
     this.hipXF.reset();
     this.hipYF.reset();
     this.shoulderF.reset();
+    this.shoulderXF.reset();
+    this.shoulderYF.reset();
     this.scaleF.reset();
     this.kBuf = [];
     this.kFor = null;

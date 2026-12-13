@@ -4,6 +4,8 @@ import type { Difficulty } from '../ai/AIEngine';
 export type ControlMode = 'camera' | 'mouse';
 export type Handedness = 'destro' | 'canhoto';
 export type AssistLevel = 'nenhuma' | 'leve' | 'media' | 'alta';
+/** Como a câmera move a raquete: 2D (lado e altura medidos, padrão) ou 3D (experimental). */
+export type CameraMode = '2d' | '3d';
 
 export interface Settings {
   quality: Quality;
@@ -16,6 +18,7 @@ export interface Settings {
   cameraId: string;
   cameraPreview: boolean;
   assist: AssistLevel;
+  cameraMode: CameraMode;
   /** Multiplica o alcance real do braço e do passo lateral (salas pequenas). */
   reach: number;
   volumeMaster: number;
@@ -37,6 +40,7 @@ export const DEFAULT_SETTINGS: Settings = {
   cameraId: '',
   cameraPreview: true,
   assist: 'leve',
+  cameraMode: '2d',
   reach: 1,
   volumeMaster: 0.8,
   volumeEffects: 0.9,

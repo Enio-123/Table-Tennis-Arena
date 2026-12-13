@@ -83,6 +83,14 @@ export interface SynthOpts {
   body?: { shift?: THREE.Vector3; yaw?: number };
   /** Ruído parecido com o de uma webcam de verdade (ver WEBCAM). */
   webcam?: WebcamState;
+  /**
+   * Câmera mais perto (dist, m até o quadril; padrão 2) e mais alta (up, m):
+   * quem joga colado na webcam aparece só da cintura para cima. Pontos fora da
+   * imagem saem como o MediaPipe faz: chutados, tremendo e com pouca visibilidade.
+   */
+  view?: { dist: number; up: number };
+  /** Mão livre levantada (m), para o gesto do saque. */
+  freeLift?: number;
 }
 
 /**
@@ -201,7 +209,11 @@ export function synthFrame(p: SynthPaddle, o: SynthOpts): FrameResult {
   const wg = () => (wc ? wc.g() : 0);
   const geo = handGeometry(p);
   const { c, pts, wrist, palmCam } = geo;
-  const img = (q: THREE.Vector3, ref: number, k = 1): Lm => {
+  const view = o.view;
+  const toView = (q: THREE.Vector3) => (view ? new THREE.Vector3(q.x, q.y + view.up, q.z + view.dist - 2) : q);
+  const img = (q0: THREE.Vector3, ref0: number, k = 1): Lm => {
+    const q = toView(q0);
+    const ref = view ? ref0 + view.dist - 2 : ref0;
     const pr = project(q);
     return { x: pr.x + jit(k), y: pr.y + jit(k) / ASPECT, z: (q.z - ref) / fxAt(ref) };
   };
@@ -254,7 +266,7 @@ export function synthFrame(p: SynthPaddle, o: SynthOpts): FrameResult {
     set(11, body(sx, -0.48, 0));
     set(12, body(-sx, -0.48, 0));
     set(13, body(sx + 0.06, -0.25, 0.02));
-    set(15, body(sx + 0.08, -0.05, -0.02));
+    set(15, body(sx + 0.08, -0.05 - (o.freeLift ?? 0), -0.02));
     set(17, body(sx + 0.09, 0.02, -0.02), 0.8);
     set(19, body(sx + 0.07, 0.03, -0.02), 0.8);
     set(21, body(sx + 0.06, 0.01, -0.03), 0.8);
@@ -292,16 +304,26 @@ export function synthFrame(p: SynthPaddle, o: SynthOpts): FrameResult {
           wl.z += jumpArm.z;
         }
       }
-      image.push({ ...l, v: vis[i] });
-      world.push(wl);
+      let v = vis[i];
+      if (view && (l.x < 0 || l.x > 1 || l.y < 0 || l.y > 1)) {
+        // Fora da imagem: o MediaPipe chuta o ponto, que treme muito.
+        v = Math.min(v, 0.15);
+        l.x += gauss(rng) * 0.03;
+        l.y += (gauss(rng) * 0.03) / ASPECT;
+        wl.y += gauss(rng) * 0.08;
+        wl.z += gauss(rng) * 0.1;
+      }
+      image.push({ ...l, v });
+      world.push({ ...wl, v });
     }
     pose = { image, world };
   }
   // Borracha.
   const cands: { a: Blob[]; b: Blob[] } = { a: [], b: [] };
   if (o.blob && !(wn && typeof o.blob !== 'object' && wc!.rng() < wn.blobMiss)) {
-    const pr = project(c);
-    let major = (0.079 / fxAt(c.z)) * 320;
+    const cv = toView(c);
+    const pr = project(cv);
+    let major = (0.079 / fxAt(cv.z)) * 320;
     let cx = pr.x, cyy = pr.y;
     if (wn) {
       major *= Math.exp(wg() * wn.blobSize);

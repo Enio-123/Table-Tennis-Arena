@@ -27,7 +27,7 @@ export function createModules(app: App): AppModules {
         const s = app.settings.get();
         v.reach = s.reach;
         v.motion.handedness = s.handedness;
-        const d = new CameraDriver(v, game.predictor, game.solver, { handedness: s.handedness, preview: s.cameraPreview });
+        const d = new CameraDriver(v, game.predictor, game.solver, { handedness: s.handedness, preview: s.cameraPreview, mode: s.cameraMode === '3d' ? '3d' : '2d' });
         v.start(s.cameraId || v.profile.cameraId).catch((err: Error) => {
           d.failure = err.message;
         });

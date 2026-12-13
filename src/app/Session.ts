@@ -122,7 +122,14 @@ export class Session {
           : cfg.kind === 'saque'
             ? 'Treino · Saque'
             : 'Treino · Rally livre';
-    const assistLabel = this.near instanceof MouseDriver ? 'Mouse (assistido)' : ASSIST_AMOUNT[cfg.assist] > 0 ? `Câmera · assistência ${ASSIST_LABEL[cfg.assist]}` : 'Câmera · sem assistência';
+    const assistLabel =
+      this.near instanceof MouseDriver
+        ? 'Mouse (assistido)'
+        : this.near.kind === 'camera' && (this.near as { mode?: string }).mode === '2d'
+          ? `Câmera 2D · direção assistida (${ASSIST_LABEL[cfg.assist]})`
+          : ASSIST_AMOUNT[cfg.assist] > 0
+            ? `Câmera · assistência ${ASSIST_LABEL[cfg.assist]}`
+            : 'Câmera · sem assistência';
     this.hud = new Hud({ near: settings.playerName || 'Você', far: farName }, pill, assistLabel);
     this.hud.pauseBtn.addEventListener('click', () => this.events.onPause());
     this.wireGameEvents();
@@ -371,6 +378,7 @@ export class Session {
       report,
     };
     if (this.online) rec.confirmed = this.online.confirmed === true;
+    if (this.near.kind === 'camera') rec.cameraMode = (this.near as { mode?: string }).mode === '2d' ? '2d' : '3d';
     if (this.cfg.kind === 'saque' || this.cfg.kind === 'maquina') {
       rec.report.accuracy = { hits: g.training.total, inTable: g.training.inTable, pct: g.training.total ? Math.round((g.training.inTable / g.training.total) * 100) : 0 };
     }

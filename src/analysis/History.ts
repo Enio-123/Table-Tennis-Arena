@@ -9,6 +9,8 @@ export interface MatchRecord {
   kind: MatchKind;
   opponent: string;
   control: 'camera' | 'mouse';
+  /** Câmera: 2D (lado e altura medidos, golpe guiado) ou 3D. Partidas antigas não têm. */
+  cameraMode?: '2d' | '3d';
   assist: string;
   bestOf: number;
   result: 'vitoria' | 'derrota' | 'treino' | 'abandonada';
