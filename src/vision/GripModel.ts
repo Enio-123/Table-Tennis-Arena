@@ -87,8 +87,9 @@ export class GripLearner {
   private bs: number[] = [];
 
   push(g: Grip | null): void {
-    // Fora disso não é uma pegada de raquete (mancha errada ou mão mal lida).
-    if (!g || g.a < 0.6 || g.a > 2.6 || Math.abs(g.b) > 1.3) return;
+    // Fora disso não é uma pegada de raquete (mancha errada ou mão mal lida). Largo de propósito:
+    // clássica, caneta e punho dobrado mudam bastante onde a lâmina fica em relação à mão.
+    if (!g || g.a < 0.3 || g.a > 2.8 || Math.abs(g.b) > 1.8) return;
     this.as.push(g.a);
     this.bs.push(g.b);
     if (this.as.length > 400) {
