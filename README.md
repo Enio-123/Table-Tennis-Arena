@@ -20,7 +20,7 @@ Sem câmera dá para jogar tudo no **mouse** (o toque é assistido e isso aparec
 3. A raquete começa no meio da linha de fundo, fora da mesa. Segure a raquete parada na sua frente por meio segundo: essa posição vira o meio da linha e a partida começa (tecla **C** ou **Centralizar raquete** na pausa centraliza de novo). Para frente ela para antes da linha branca e nunca entra na mesa.
 4. A raquete virtual segue a sua, com o atraso da câmera (~0,1 s): bata um pouquinho antes. A raquete que aparece é a que bate na bola. Raquete translúcida = rastreamento fraco naquele instante, ela não bate.
 5. **Saque:** jogue a bola para cima com a mão livre (ou aperte espaço) e bata na descida.
-6. O canto da tela mostra câmera, corpo e raquete (verde/amarelo/vermelho) e avisa quando o rastreamento falha (inclusive quando a câmera manda poucos quadros por falta de luz). A miniatura da câmera pode ser desligada em Configurações.
+6. O canto da tela mostra câmera, corpo e raquete (verde/amarelo/vermelho) e avisa quando o rastreamento falha. O indicador da câmera mostra os quadros que ela entrega de verdade e, quando ela entrega menos do que promete, os dois números ("Câmera 15 de 30 fps": quase sempre pouca luz; veja a opção **Manter 30 quadros com pouca luz** nas Configurações). A tecla F3 mostra os detalhes (modo da câmera, quadros que chegam, análise). A miniatura da câmera pode ser desligada em Configurações.
 
 ### 2D estável (padrão desde a 1.3) ou 3D
 

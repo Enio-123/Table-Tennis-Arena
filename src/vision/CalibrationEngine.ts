@@ -1,3 +1,5 @@
+import type { Keep30State } from './Keep30';
+import { keep30Text, rateIssue, rateMessage } from './cameraRates';
 import * as THREE from 'three';
 import { modelFromStats, type ColorModel, type HSVStats } from './ColorSegmenter';
 import { encodeLut, NBINS, shrinkRect, trainPair, type Rect } from './ColorLearner';
@@ -71,6 +73,14 @@ export interface CameraInfo {
   id: string;
   /** Modelo do corpo em uso (full = preciso, lite = leve). */
   poseModel?: string;
+  /** Quadros/s que a câmera entrega ao navegador (fps = os que chegam à página). */
+  sourceFps?: number;
+  /** Modo combinado com a câmera: resolução e quadros/s prometidos. */
+  modeW?: number;
+  modeH?: number;
+  modeFps?: number;
+  /** Estado da opção "Manter 30 quadros com pouca luz". */
+  keep30?: Keep30State;
 }
 
 /** Medidas extras que um passo pede ao worker. */
@@ -308,14 +318,17 @@ export class CalibrationEngine {
     switch (this.step.id) {
       case 'camera': {
         const res = `${cam.width} x ${cam.height}`;
+        const src = cam.sourceFps ?? cam.fps;
         const measures: [string, string][] = [
           ['Câmera', cam.label || 'padrão'],
           ['Resolução', res],
-          ['Quadros por segundo', cam.fps ? cam.fps.toFixed(0) : '—'],
+          ['Modo da câmera', cam.modeFps ? `${cam.modeW ?? cam.width} x ${cam.modeH ?? cam.height} a ${cam.modeFps.toFixed(0)} quadros/s` : '—'],
+          ['Quadros que chegam', src ? src.toFixed(0) : '—'],
           ['Analisados por segundo', cam.processedFps ? cam.processedFps.toFixed(0) : '—'],
           ['Atraso da análise', cam.latencyMs ? `${cam.latencyMs.toFixed(0)} ms` : '—'],
           ['Processamento', cam.delegate === 'GPU' ? 'Placa de vídeo' : cam.delegate === 'CPU' ? 'Processador' : '—'],
           ['Modelo do corpo', cam.poseModel === 'full' ? 'preciso' : cam.poseModel === 'lite' ? 'leve (computador mais lento)' : '—'],
+          ['Exposição', keep30Text(cam.keep30)],
         ];
         if (elapsed < 2.5 || !cam.fps) return { status: 'medindo', message: 'Medindo a câmera...', measures, progress: Math.min(1, elapsed / 2.5) };
         const small = Math.min(cam.width, cam.height) < 360;
@@ -324,12 +337,16 @@ export class CalibrationEngine {
           return { status: 'ok', message: 'Câmera boa para jogar.', measures, progress: 1 };
         }
         const n = Math.round(cam.processedFps);
+        // Onde os quadros se perdem: na câmera (luz ou modo) ou na análise.
+        const rates = { source: src, mode: cam.modeFps ?? 0, page: cam.fps, analyzed: cam.processedFps, latencyMs: cam.latencyMs, keep30: cam.keep30 };
+        const issue = rateIssue(rates);
+        const why = issue === 'escuro' || issue === 'modo' || issue === 'pagina' ? `${rateMessage(rates)}.` : null;
         if (cam.processedFps >= 12) {
           this.set('aviso');
-          return { status: 'aviso', message: `Dá para jogar, mas com ${n} análises por segundo os golpes rápidos podem escapar. Feche outros programas ou use Gráficos: Baixa.`, measures, progress: 1 };
+          return { status: 'aviso', message: why ? `Dá para jogar com ${n} análises por segundo. ${why}` : `Dá para jogar, mas com ${n} análises por segundo os golpes rápidos podem escapar. Feche outros programas ou use Gráficos: Baixa.`, measures, progress: 1 };
         }
         this.set('falhou');
-        return { status: 'falhou', message: `Só ${n} análises por segundo: pouco para rastrear a raquete. Feche programas pesados, use Gráficos: Baixa ou tente outra câmera.`, measures, progress: 1 };
+        return { status: 'falhou', message: why ? `Só ${n} análises por segundo. ${why}` : `Só ${n} análises por segundo: pouco para rastrear a raquete. Feche programas pesados, use Gráficos: Baixa ou tente outra câmera.`, measures, progress: 1 };
       }
       case 'luz': {
         if (r?.luma) {

@@ -14,6 +14,8 @@ import type { BodyState } from '../../vision/HumanTrackingEngine';
 import type { TrackState } from '../../vision/VisionSystem';
 import type { TrackingSample, StrokeSample } from '../../analysis/PerformanceAnalyzer';
 import type { TrackingStatus } from '../../ui/Hud';
+import type { Keep30State } from '../../vision/Keep30';
+import { cameraChip, rateMessage, type CameraRates } from '../../vision/cameraRates';
 import { drawPreview } from '../../ui/preview';
 import { Pointer2D } from './Pointer2D';
 import { returnShot, serveShot, strokeFromMotion } from '../ShotModel';
@@ -26,8 +28,13 @@ export interface TrackingSource {
   profile: { paddleWrist: 15 | 16; heightCm?: number; forehand?: 'red' | 'black' };
   /** Alcance escolhido nas Configurações (multiplica o movimento). */
   reach?: number;
-  /** fps = quadros que a própria câmera entrega (antes da análise). */
-  camera: { state: string; video: HTMLVideoElement | null; error?: string | null; fps?: number };
+  /**
+   * fps = quadros que chegam à página; sourceFps = quadros que a câmera entrega
+   * ao navegador; mode = o que ela promete (modo combinado).
+   */
+  camera: { state: string; video: HTMLVideoElement | null; error?: string | null; fps?: number; sourceFps?: number; mode?: { frameRate: number } | null };
+  /** Opção "Manter 30 quadros com pouca luz" (o VisionSystem tem; os testes podem omitir). */
+  keep30?: { state: Keep30State };
   workerState: string;
   workerError: string | null;
   processedFps: number;
@@ -716,6 +723,19 @@ export class CameraDriver implements PaddleDriver {
     }
   }
 
+  /** As medidas de quadros por segundo do sensor até o jogo. */
+  rates(): CameraRates {
+    const s = this.src;
+    return {
+      source: s.camera.sourceFps ?? s.camera.fps ?? 0,
+      mode: s.camera.mode?.frameRate ?? 0,
+      page: s.camera.fps ?? 0,
+      analyzed: s.processedFps,
+      latencyMs: s.latencyMs,
+      keep30: s.keep30?.state,
+    };
+  }
+
   status(): TrackingStatus {
     const s = this.src;
     const fps = s.processedFps;
@@ -740,11 +760,9 @@ export class CameraDriver implements PaddleDriver {
         ps.source === 'braço' || ps.source === 'cor+braço'
           ? 'Raquete com pouca confiança: só o braço aparece, mostre a mão da raquete para a câmera'
           : 'Raquete com pouca confiança: mais luz na sua frente e a mão da raquete visível';
-    else if ((s.camera.fps ?? 0) > 0 && (s.camera.fps ?? 0) < 20)
-      // Webcam com pouca luz alonga cada foto: menos quadros e golpe borrado (o jogo não muda isso).
-      message = `Câmera mandando só ${Math.round(s.camera.fps ?? 0)} quadros/s (pouca luz): acenda a luz ou fique de frente para uma janela`;
-    else if (fps > 0 && fps < 15) message = `Análise lenta (${Math.round(fps)} quadros/s): feche programas pesados ou use Gráficos Baixa`;
-    return { camera, body: bodySt, paddle: paddleSt, fps, latencyMs: lat, message };
+    // Onde os quadros se perdem: câmera (pouca luz ou modo lento), página ou análise.
+    else message = rateMessage(this.rates());
+    return { camera, body: bodySt, paddle: paddleSt, fps, latencyMs: lat, message, chip: cameraChip(this.rates()) };
   }
 
   trackingTick(sink: TrackingSink, dt: number): void {

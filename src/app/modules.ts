@@ -3,6 +3,7 @@ import { VisionSystem } from '../vision/VisionSystem';
 import { CameraDriver } from '../game/drivers/CameraDriver';
 import { openCalibration } from '../ui/calibrationScreen';
 import { openRooms } from '../ui/roomsScreen';
+import { keep30Text } from '../vision/cameraRates';
 
 /**
  * Liga a câmera (um único VisionSystem para calibração e partidas), a
@@ -15,6 +16,9 @@ export function createModules(app: App): AppModules {
     if (!vision) {
       vision = new VisionSystem();
       (window as unknown as { __ttaVision?: VisionSystem }).__ttaVision = vision;
+      const v = vision;
+      // Fechando a página com a exposição travada: devolve a automática à câmera.
+      window.addEventListener('pagehide', () => v.camera.releaseOnUnload());
     }
     return vision;
   };
@@ -26,6 +30,7 @@ export function createModules(app: App): AppModules {
       return (game) => {
         const s = app.settings.get();
         v.reach = s.reach;
+        v.keep30.enabled = s.keep30;
         v.motion.handedness = s.handedness;
         const d = new CameraDriver(v, game.predictor, game.solver, { handedness: s.handedness, preview: s.cameraPreview, mode: s.cameraMode === '3d' ? '3d' : '2d' });
         v.start(s.cameraId || v.profile.cameraId).catch((err: Error) => {
@@ -40,8 +45,16 @@ export function createModules(app: App): AppModules {
       };
     },
     isCalibrated: () => getVision().calibrated,
+    cameraStats: () => {
+      const v = vision;
+      if (!v || v.camera.state !== 'ao-vivo') return null;
+      const m = v.camera.mode;
+      const modo = m ? `${m.width}x${m.height} a ${Math.round(m.frameRate)}` : '?';
+      return `câmera ${modo}  chegam ${Math.round(v.camera.sourceFps)}  página ${Math.round(v.camera.fps)}\nanálise ${Math.round(v.processedFps)}/s  ${Math.round(v.latencyMs)} ms  exposição ${keep30Text(v.keep30.state)}`;
+    },
     showCalibration: (a, then) => {
       const v = getVision();
+      v.keep30.enabled = a.settings.get().keep30;
       a.scenePaused = true;
       openCalibration(v, {
         mount: (el) => a.mount(el),

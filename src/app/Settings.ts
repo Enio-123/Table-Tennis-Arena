@@ -19,6 +19,12 @@ export interface Settings {
   cameraPreview: boolean;
   assist: AssistLevel;
   cameraMode: CameraMode;
+  /**
+   * Com pouca luz a webcam cai para metade dos quadros: ligado, o jogo trava a
+   * exposição para manter os quadros (só se a câmera deixar, medindo antes e
+   * depois; a imagem fica mais escura).
+   */
+  keep30: boolean;
   /** Multiplica o alcance real do braço e do passo lateral (salas pequenas). */
   reach: number;
   volumeMaster: number;
@@ -41,6 +47,7 @@ export const DEFAULT_SETTINGS: Settings = {
   cameraPreview: true,
   assist: 'leve',
   cameraMode: '2d',
+  keep30: false,
   reach: 1,
   volumeMaster: 0.8,
   volumeEffects: 0.9,

@@ -216,6 +216,15 @@ describe('Raquete real: toque visão + física', () => {
     (tracker.camera as { fps?: number }).fps = 30;
     tracker.processedFps = 9;
     expect(d.status().message).toContain('Análise lenta (9 quadros/s)');
+    // A câmera promete 30 e entrega 15 (pouca luz): o aviso e o indicador mostram os dois números.
+    Object.assign(tracker.camera, { fps: 15, sourceFps: 15, mode: { frameRate: 30 } });
+    tracker.processedFps = 15;
+    expect(d.status().message).toContain('Câmera em 15 de 30 quadros/s');
+    expect(d.status().chip).toBe('Câmera 15 de 30 fps · 50 ms');
+    Object.assign(tracker.camera, { fps: 30, sourceFps: 30 });
+    tracker.processedFps = 30;
+    expect(d.status().message).toBeNull();
+    expect(d.status().chip).toBe('Câmera 30 fps · 50 ms');
     d.failure = 'permissão negada';
     expect(d.status().message).toBe('Câmera indisponível: permissão negada');
     expect(d.status().camera).toBe('bad');

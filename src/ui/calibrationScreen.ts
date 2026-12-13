@@ -86,6 +86,11 @@ export function openCalibration(vision: VisionSystem, host: CalibrationHost): vo
     label: vision.camera.label,
     id: vision.camera.deviceId,
     poseModel: vision.poseModel ?? '',
+    sourceFps: vision.camera.sourceFps,
+    modeW: vision.camera.mode?.width,
+    modeH: vision.camera.mode?.height,
+    modeFps: vision.camera.mode?.frameRate,
+    keep30: vision.keep30.state,
   });
 
   function render(): void {

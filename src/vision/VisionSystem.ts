@@ -7,6 +7,7 @@ import { DEFAULT_PROFILE, loadProfile, type CalibrationProfile } from './profile
 import type { FrameRequest, FrameResult, FromWorker, PoseModel } from './protocol';
 import { decodeLut, type Rect } from './ColorLearner';
 import { pickHand } from './GripModel';
+import { Keep30 } from './Keep30';
 
 export interface TrackState {
   result: FrameResult;
@@ -17,16 +18,26 @@ export interface TrackState {
 
 type Extra = Pick<FrameRequest, 'luma' | 'sample' | 'coverage' | 'hist'>;
 
+/** Quadro já copiado da câmera, pronto para ir ao worker. */
+interface Grabbed {
+  t: number;
+  bitmap: ImageBitmap;
+  crop: FrameRequest['crop'];
+}
+
 /** Lado (px) do recorte ampliado em volta do punho que vai para o MediaPipe Hands. */
 const CROP_PX = 320;
 
 /**
  * Junta câmera, worker de visão e os motores de rastreamento. Cada quadro da
- * câmera vai para o worker (se ele estiver livre; quadro velho é descartado),
- * e o resultado atualiza corpo, raquete e golpes.
+ * câmera vai para o worker; se ele ainda estiver ocupado, o quadro mais novo
+ * fica guardado e vai assim que a análise anterior termina (em vez de esperar
+ * o próximo quadro). O resultado atualiza corpo, raquete e golpes.
  */
 export class VisionSystem {
   readonly camera = new CameraManager();
+  /** Opção "Manter 30 quadros com pouca luz" (trava a exposição só quando ajuda, medindo). */
+  readonly keep30 = new Keep30(this.camera);
   readonly human = new HumanTrackingEngine();
   readonly paddle = new PaddleTrackingEngine();
   readonly motion = new MotionAnalysisEngine();
@@ -47,6 +58,15 @@ export class VisionSystem {
   private extras: { extra: Extra; resolve: (r: FrameResult) => void }[] = [];
   private resultTimes: number[] = [];
   private latencies: number[] = [];
+  /** Quadro que chegou com a análise ocupada (o mais novo), esperando a vez. */
+  private held: Grabbed | null = null;
+  private grabbing = false;
+  /** Quanto tempo cada análise ocupa o worker (ms), para saber se vale guardar quadro. */
+  private busyMs: number[] = [];
+  /** Instante do último quadro mandado: nunca manda um quadro mais velho depois de um mais novo. */
+  private lastSentT = -Infinity;
+  private keepTick = 0;
+  private lastLuma: { t: number; mean: number } | null = null;
   readonly listeners = new Set<(s: TrackState) => void>();
   lastError: string | null = null;
 
@@ -184,13 +204,19 @@ export class VisionSystem {
 
   async start(deviceId = ''): Promise<void> {
     await this.initWorker();
-    if (this.camera.state !== 'ao-vivo' || (deviceId && this.camera.deviceId !== deviceId)) await this.camera.start(deviceId);
-    this.camera.onFrame((t) => this.pump(t));
+    if (this.camera.state !== 'ao-vivo' || (deviceId && this.camera.deviceId !== deviceId)) {
+      await this.camera.start(deviceId);
+      this.keep30.reset();
+    }
+    this.camera.onFrame((t) => void this.pump(t));
   }
 
   stop(): void {
     this.camera.onFrame(null);
     this.camera.stop();
+    this.keep30.reset();
+    this.dropHeld();
+    this.lastSentT = -Infinity;
     this.busy = false;
     this.latest = null;
     this.human.reset();
@@ -292,19 +318,56 @@ export class VisionSystem {
     return [w.x - 0.22, w.y - 0.3, w.x + 0.22, w.y + 0.22];
   }
 
+  /** Vale guardar o quadro que chega com a análise ocupada? Só se a análise durar menos de ~2 quadros (senão só aumenta o atraso). */
+  private holdWorthIt(): boolean {
+    if (this.busyMs.length < 5) return true;
+    const sorted = [...this.busyMs].sort((a, b) => a - b);
+    const med = sorted[Math.floor(sorted.length / 2)];
+    const frame = 1000 / Math.max(5, this.camera.sourceFps || 30);
+    return med < frame * 2.2;
+  }
+
+  private dropHeld(): void {
+    if (!this.held) return;
+    this.held.bitmap.close();
+    this.held.crop?.bitmap.close();
+    this.held = null;
+  }
+
   private async pump(t: number): Promise<void> {
     if (!this.worker || this.workerState !== 'pronto') return;
-    if (this.busy && performance.now() - this.busySince < 1000) return;
     const v = this.camera.video;
     if (!v.videoWidth) return;
+    if (this.busy && performance.now() - this.busySince < 1000) {
+      // Análise ocupada: copia este quadro agora (o mais novo) para mandar logo que ela terminar.
+      if (this.grabbing || !this.holdWorthIt()) return;
+      this.grabbing = true;
+      const g = await this.grab(t);
+      this.grabbing = false;
+      if (!g) return;
+      if (!this.busy && this.workerState === 'pronto') {
+        this.send(g);
+        return;
+      }
+      this.dropHeld();
+      this.held = g;
+      return;
+    }
     this.busy = true;
     this.busySince = performance.now();
+    this.dropHeld();
+    const g = await this.grab(t);
+    if (!g || !this.send(g)) this.busy = false;
+  }
+
+  /** Copia o quadro atual do vídeo: imagem inteira (640 de largura) e o recorte ampliado em volta do punho. */
+  private async grab(t: number): Promise<Grabbed | null> {
+    const v = this.camera.video;
     const vw = v.videoWidth, vh = v.videoHeight;
+    if (!vw) return null;
     const w = 640;
     const h = Math.round((w * vh) / vw);
     const rect = this.cropRect(vh / vw, performance.now());
-    let bitmap: ImageBitmap;
-    let crop: FrameRequest['crop'] = null;
     try {
       // Os dois começam na mesma tarefa: o mesmo quadro do vídeo vai para a imagem inteira e para o recorte.
       const full = createImageBitmap(v, { resizeWidth: w, resizeHeight: h, resizeQuality: 'low' });
@@ -312,13 +375,23 @@ export class VisionSystem {
         ? createImageBitmap(v, rect[0] * vw, rect[1] * vh, (rect[2] - rect[0]) * vw, (rect[3] - rect[1]) * vh, { resizeWidth: CROP_PX, resizeHeight: CROP_PX, resizeQuality: 'medium' }).catch(() => null)
         : Promise.resolve(null);
       const [b, c] = await Promise.all([full, part]);
-      bitmap = b;
-      if (c && rect) crop = { bitmap: c, rect };
+      return { t, bitmap: b, crop: c && rect ? { bitmap: c, rect } : null };
     } catch (err) {
-      this.busy = false;
       this.lastError = String(err);
-      return;
+      return null;
     }
+  }
+
+  /** Manda o quadro ao worker (false se ele foi descartado por ser mais velho que o último mandado). */
+  private send(g: Grabbed): boolean {
+    if (!this.worker || g.t <= this.lastSentT) {
+      g.bitmap.close();
+      g.crop?.bitmap.close();
+      return false;
+    }
+    this.lastSentT = g.t;
+    this.busy = true;
+    this.busySince = performance.now();
     const pending = this.extras.splice(0, this.extras.length);
     const extra: Extra = {};
     for (const p of pending) Object.assign(extra, p.extra);
@@ -326,21 +399,33 @@ export class VisionSystem {
     const req: FrameRequest = {
       type: 'frame',
       id: ++this.frameId,
-      t,
-      bitmap,
+      t: g.t,
+      bitmap: g.bitmap,
       models: { a: this.profile.red, b: this.profile.black },
       luts: this.currentLuts(),
       roi: extra.sample || extra.coverage ? null : this.roi(),
-      crop,
+      crop: g.crop,
       ...extra,
     };
-    this.worker.postMessage(req, crop ? [bitmap, crop.bitmap] : [bitmap]);
+    this.worker.postMessage(req, g.crop ? [g.bitmap, g.crop.bitmap] : [g.bitmap]);
+    return true;
   }
   private pendingResolvers = new Map<number, ((r: FrameResult) => void)[]>();
 
   private onResult(r: FrameResult): void {
     this.busy = false;
     const now = performance.now();
+    this.busyMs.push(now - this.busySince);
+    if (this.busyMs.length > 15) this.busyMs.shift();
+    // O quadro guardado (chegou com a análise ocupada) vai agora, antes de processar este resultado.
+    const held = this.held;
+    this.held = null;
+    if (held && this.workerState === 'pronto' && this.camera.state === 'ao-vivo') this.send(held);
+    else if (held) {
+      held.bitmap.close();
+      held.crop?.bitmap.close();
+    }
+    if (r.luma) this.lastLuma = { t: now / 1000, mean: r.luma.mean };
     this.resultTimes.push(now);
     while (this.resultTimes.length > 2 && now - this.resultTimes[0] > 2000) this.resultTimes.shift();
     this.latencies.push(now - r.t);
@@ -364,5 +449,14 @@ export class VisionSystem {
       for (const fn of res) fn(r);
     }
     for (const l of this.listeners) l(this.latest);
+    this.tickKeep30(now / 1000);
+  }
+
+  /** Confere a opção "Manter 30 quadros" a cada meio segundo (e pede uma medida de brilho quando ela precisa). */
+  private tickKeep30(now: number): void {
+    if (now - this.keepTick < 0.5) return;
+    this.keepTick = now;
+    if (this.keep30.wantsLuma(now) && !(this.lastLuma && this.lastLuma.t > now - 0.6)) void this.request({ luma: true });
+    void this.keep30.tick(now, this.lastLuma);
   }
 }

@@ -5,7 +5,7 @@ Unidades em metros, segundos e radianos. Origem no centro da mesa, no chão. +Z 
 ## Laço principal
 
 - Física em passo fixo de **240 Hz** (`core/FixedLoop.ts`), independente do FPS; o desenho interpola entre estados.
-- Visão computacional num **Web Worker** de módulo (`vision/vision.worker.ts`), no ritmo da câmera. Cada resultado tem carimbo de tempo. O jogo não prevê a pose (a previsão amplificava o tremido da webcam): a raquete desenhada é a medida, com o atraso da câmera, e é ela que bate na bola.
+- Visão computacional num **Web Worker** de módulo (`vision/vision.worker.ts`), no ritmo da câmera. Cada resultado tem carimbo de tempo. Quadro que chega com o worker ocupado fica guardado (só o mais novo) e vai assim que ele termina, nunca fora de ordem. O jogo não prevê a pose (a previsão amplificava o tremido da webcam): a raquete desenhada é a medida, com o atraso da câmera, e é ela que bate na bola.
 - Os módulos conversam por um `EventBus` tipado (`core/EventBus.ts`, contrato em `game/types.ts`).
 - Qualquer coisa que move uma raquete é um `PaddleDriver` (`game/types.ts`): câmera, mouse, IA ou adversário da rede. O motor do jogo não sabe qual é.
 
@@ -13,7 +13,7 @@ Unidades em metros, segundos e radianos. Origem no centro da mesa, no chão. +Z 
 
 | Módulo | Onde está | O que faz |
 |---|---|---|
-| CameraManager | `vision/CameraManager.ts` | Permissão, escolha da câmera, resolução e quadros por segundo reais |
+| CameraManager | `vision/CameraManager.ts` | Permissão, escolha da câmera, pedido de modo com 24+ quadros por segundo (volta ao pedido antigo se não houver), modo combinado, quadros entregues pela câmera (contador do vídeo) e quadros que chegam à página, trava/destrava da exposição (`vision/Keep30.ts` decide quando, medindo) |
 | HumanTrackingEngine | `vision/HumanTrackingEngine.ts` | MediaPipe Pose (full, ou lite em computador lento) + Hands no worker; Hands roda num recorte ampliado em volta do punho da raquete (imagem da câmera em resolução cheia). Quadril e ombros filtrados na imagem (One Euro), corpo em metros (escala pelos ombros), punho da raquete corrigido pelo punho da mão, corpo continua presente por 0,3 s numa falha curta |
 | PaddleTrackingEngine | `vision/PaddleTrackingEngine.ts`, `vision/GripModel.ts`, `vision/MotionFilter.ts` | Raquete por várias pistas: mão (Hands) + pegada aprendida, pontos da mão do Pose, antebraço e cor da borracha. Cada pista prevê o centro da lâmina na imagem; a mancha de cor só entra se estiver no portão previsto e com tamanho de lâmina; fusão pelo inverso da variância; confiança pela incerteza final. A profundidade vem só do punho + pegada (a cor só refina lado e altura), presa ao alcance do braço, com o viés de cada pista corrigido na troca de pista. Centro filtrado por Kalman de aceleração constante robusto (salto isolado ignorado, golpe confirmado por dois quadros, Huber). Fontes: `cor+mão`, `cor+punho`, `cor+braço`, `mão`, `punho`, `braço`, `cor` |
 | Detector de cor treinado | `vision/ColorLearner.ts`, `vision/ColorSegmenter.ts` | Histogramas YCbCr (2048 caixas) da borracha (quadrado da calibração) e do resto da imagem; tabela de razão de verossimilhança por face com limiar que sobe até o fundo confundir no máximo 0,3%; manchas por componentes conectados com solidez (quanto parece uma elipse) |
@@ -60,4 +60,4 @@ A cada passo de 240 Hz:
 
 ## Testes
 
-`npm test` roda os testes de núcleo, física, regras, IA, mouse, câmera (toque fundido com rastreador falso, máquina de bolas), câmera 2D (mapa, centralização, face, golpe, máquina de bolas e saque com a câmera sintética, inclusive a 15 quadros/s colado na câmera sem o quadril na imagem), visão (segmentação, corpo, raquete, golpes), salas e partida online completa com atraso, e armazenamento.
+`npm test` roda os testes de núcleo, física, regras, IA, mouse, câmera (toque fundido com rastreador falso, máquina de bolas), câmera 2D (mapa, centralização, face, golpe, máquina de bolas e saque com a câmera sintética, inclusive a 15 quadros/s colado na câmera sem o quadril na imagem), visão (segmentação, corpo, raquete, golpes), quadros da câmera (pedido de modo com 24+ quadros e volta ao pedido antigo, quadros medidos pelo contador do vídeo, onde os quadros se perdem, trava e destrava da exposição, opção Manter 30 quadros com câmera falsa), salas e partida online completa com atraso, e armazenamento.

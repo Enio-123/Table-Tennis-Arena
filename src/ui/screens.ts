@@ -521,6 +521,11 @@ export function settingsScreen(
     group('Câmera', camSel, cameras.length ? undefined : 'A lista de câmeras aparece depois que o navegador permite o uso da câmera (na calibração).'),
     group('Prévia da câmera na partida', seg([{ value: true, label: 'Mostrar' } as { value: boolean; label: string }, { value: false, label: 'Esconder' }].map((o) => ({ value: o.value ? 1 : 0, label: o.label })), s.cameraPreview ? 1 : 0, (v) => set('cameraPreview', v === 1))),
     cameraModeGroup(s.cameraMode, (v) => set('cameraMode', v), CAMERA_MODE_NOTE),
+    group(
+      'Manter 30 quadros com pouca luz',
+      seg([{ value: 1, label: 'Ligado' }, { value: 0, label: 'Desligado' }], s.keep30 ? 1 : 0, (v) => set('keep30', v === 1)),
+      'Com pouca luz muita webcam cai de 30 para 15 quadros por segundo. Ligado, o jogo trava a exposição da câmera para manter os quadros, só se a câmera deixar e se melhorar de verdade (ele mede antes e depois e desfaz se não ajudar). A imagem fica mais escura; ao sair, a câmera volta ao automático.',
+    ),
     group('Alcance (salas pequenas)', slider('reach', 0.8, 1.8, 0.05, (v) => `${v.toFixed(2)}x`), 'Multiplica o seu movimento. No 3D, 1,00x = movimento real e acima disso um passo curto cobre mais mesa. No 2D, 1,00x já alcança as duas pontas da mesa com o braço.'),
     group('Assistência de contato (câmera)', seg([{ value: 'nenhuma' as const, label: 'Nenhuma' }, { value: 'leve' as const, label: 'Leve' }, { value: 'media' as const, label: 'Média' }, { value: 'alta' as const, label: 'Alta' }], s.assist, (v) => set('assist', v))),
     group('Rastro da bola', seg([{ value: 1, label: 'Ligado' }, { value: 0, label: 'Desligado' }], s.ballTrail ? 1 : 0, (v) => set('ballTrail', v === 1))),

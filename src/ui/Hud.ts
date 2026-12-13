@@ -9,6 +9,8 @@ export interface TrackingStatus {
   fps: number;
   latencyMs: number;
   message: string | null;
+  /** Texto do indicador da câmera (quadros da câmera e da análise); sem ele, mostra a análise. */
+  chip?: string;
 }
 
 /**
@@ -112,7 +114,7 @@ export class Hud {
       (c.firstChild as HTMLElement).className = `dot ${st}`;
       if (text) (c.lastChild as HTMLElement).textContent = text;
     };
-    set(this.chips.camera, t.camera, `Câmera ${Math.round(t.fps)} fps · ${Math.round(t.latencyMs)} ms`);
+    set(this.chips.camera, t.camera, t.chip ?? `Câmera ${Math.round(t.fps)} fps · ${Math.round(t.latencyMs)} ms`);
     set(this.chips.body, t.body);
     set(this.chips.paddle, t.paddle);
     this.setAlert(t.message);

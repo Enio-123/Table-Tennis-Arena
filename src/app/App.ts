@@ -31,7 +31,7 @@ import type { Player } from '../game/Referee';
 import type { Room, StartInfo } from '../net/Room';
 import type { OnlineChoice } from '../ui/roomsScreen';
 
-export const VERSION = 'v1.3';
+export const VERSION = 'v1.3.1';
 
 /** Pontos de extensão: câmera/calibração e salas online entram aqui. */
 export interface AppModules {
@@ -40,6 +40,8 @@ export interface AppModules {
   showCalibration(app: App, then: (() => void) | null): void;
   showRooms(app: App): void;
   listCameras(): Promise<{ id: string; label: string }[]>;
+  /** Linha da câmera para o painel de desempenho (null com a câmera desligada). */
+  cameraStats?(): string | null;
 }
 
 /**
@@ -137,6 +139,8 @@ export class App {
     if (this.perfEl) {
       const info = this.rendering.renderer.info;
       this.perfEl.textContent = `${this.perf.fps.toFixed(0)} FPS  ${this.perf.frameMs.toFixed(1)} ms\nfísica 240 Hz  passos ${this.steps}\ndesenhos ${info.render.calls}  triângulos ${info.render.triangles}\nqualidade ${this.rendering.getQuality()}  resolução ${Math.round(this.rendering.resolutionScale * 100)}%`;
+      const cam = this.modules?.cameraStats?.();
+      if (cam) this.perfEl.textContent += `\n${cam}`;
     }
   }
 
