@@ -17,7 +17,7 @@ import { drawPreview } from '../../ui/preview';
 
 /** O que o driver usa do sistema de visão (o VisionSystem cumpre; os testes usam um falso). */
 export interface TrackingSource {
-  paddle: { state: PaddleState | null; poseAt(now: number): PaddlePose | null };
+  paddle: { state: PaddleState | null; poseAt(now: number): PaddlePose | null; velocityAt?(now: number): THREE.Vector3 | null };
   human: { state: BodyState | null };
   motion: { tossAt: number };
   profile: { paddleWrist: 15 | 16 };
@@ -157,10 +157,11 @@ export class CameraDriver implements PaddleDriver {
     if (pose && ps) {
       const k = 1 - Math.exp(-dt / CORRECTION_TAU);
       const kn = 1 - Math.exp(-dt / ORIENT_TAU);
-      this.center.addScaledVector(ps.velocity, dt).lerp(pose.center, k);
+      const vel = this.src.paddle.velocityAt?.(wall1) ?? ps.velocity;
+      this.center.addScaledVector(vel, dt).lerp(pose.center, k);
       this.normal.lerp(pose.normal, kn).normalize();
       this.up.copy(pose.up);
-      this.vel.copy(ps.velocity);
+      this.vel.copy(vel);
       body.confidence = ps.confidence;
       body.sampleAge = Math.max(0, wall1 - ps.t);
     } else {
@@ -339,8 +340,12 @@ export class CameraDriver implements PaddleDriver {
     else if (s.workerState !== 'pronto') message = 'Carregando a visão computacional...';
     else if (!s.latest) message = 'Aguardando a primeira imagem analisada...';
     else if (!body?.present) message = 'Você saiu da imagem: fique inteiro na frente da câmera';
-    else if (!ps?.present) message = 'Raquete perdida: mostre a borracha para a câmera';
-    else if (ps.confidence < MIN_CONTACT_CONFIDENCE) message = 'Raquete com pouca confiança: melhore a luz ou mostre mais a borracha';
+    else if (!ps?.present) message = 'Raquete perdida: deixe a mão da raquete visível para a câmera';
+    else if (ps.confidence < MIN_CONTACT_CONFIDENCE)
+      message =
+        ps.source === 'braço' || ps.source === 'cor+braço'
+          ? 'Raquete com pouca confiança: só o braço aparece, mostre a mão da raquete para a câmera'
+          : 'Raquete com pouca confiança: mais luz na sua frente e a mão da raquete visível';
     else if (fps > 0 && fps < 15) message = `Câmera lenta (${Math.round(fps)} quadros/s): golpes rápidos ficam borrados`;
     return { camera, body: bodySt, paddle: paddleSt, fps, latencyMs: lat, message };
   }

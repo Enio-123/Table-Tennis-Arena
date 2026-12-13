@@ -1,9 +1,12 @@
+import * as THREE from 'three';
 import { CameraManager } from './CameraManager';
 import { HumanTrackingEngine, type BodyState } from './HumanTrackingEngine';
 import { PaddleTrackingEngine, type PaddleState } from './PaddleTrackingEngine';
 import { MotionAnalysisEngine, type StrokeEvent } from './MotionAnalysisEngine';
 import { DEFAULT_PROFILE, loadProfile, type CalibrationProfile } from './profile';
-import type { FrameRequest, FrameResult, FromWorker } from './protocol';
+import type { FrameRequest, FrameResult, FromWorker, PoseModel } from './protocol';
+import { decodeLut, type Rect } from './ColorLearner';
+import { pickHand } from './GripModel';
 
 export interface TrackState {
   result: FrameResult;
@@ -12,7 +15,10 @@ export interface TrackState {
   stroke: StrokeEvent | null;
 }
 
-type Extra = Pick<FrameRequest, 'luma' | 'sample' | 'coverage'>;
+type Extra = Pick<FrameRequest, 'luma' | 'sample' | 'coverage' | 'hist'>;
+
+/** Lado (px) do recorte ampliado em volta do punho que vai para o MediaPipe Hands. */
+const CROP_PX = 320;
 
 /**
  * Junta câmera, worker de visão e os motores de rastreamento. Cada quadro da
@@ -29,6 +35,8 @@ export class VisionSystem {
   workerState: 'off' | 'carregando' | 'pronto' | 'erro' = 'off';
   workerError: string | null = null;
   delegate: 'GPU' | 'CPU' | null = null;
+  /** Modelo do corpo em uso: 'full' (mais preciso) ou 'lite' (mais leve, para computador lento). */
+  poseModel: PoseModel | null = null;
   latest: TrackState | null = null;
   reach = 1;
   private worker: Worker | null = null;
@@ -80,6 +88,7 @@ export class VisionSystem {
         if (m.type === 'ready') {
           this.workerState = 'pronto';
           this.delegate = m.delegate;
+          this.poseModel = m.pose;
           resolve();
         } else if (m.type === 'error') {
           if (m.stage === 'init') {
@@ -97,10 +106,14 @@ export class VisionSystem {
         this.workerError = 'Erro no worker de visão: ' + (e.message || 'desconhecido');
         reject(new Error(this.workerError));
       };
-      const forced = new URLSearchParams(location.search).get('visao');
+      const params = new URLSearchParams(location.search);
+      const forced = params.get('visao');
       this.wantDelegate = forced === 'cpu' ? 'CPU' : 'GPU';
       this.autoDelegate = !forced;
-      w.postMessage({ type: 'init', base: this.base(), delegate: this.wantDelegate });
+      const forcedPose = params.get('corpo');
+      this.wantPose = forcedPose === 'leve' ? 'lite' : 'full';
+      this.autoPose = !forcedPose;
+      w.postMessage({ type: 'init', base: this.base(), delegate: this.wantDelegate, pose: this.wantPose });
     });
     return this.ready;
   }
@@ -114,6 +127,10 @@ export class VisionSystem {
   private procMs: number[] = [];
   private gpuMedian = 0;
   private delegateTries = 0;
+  private wantPose: PoseModel = 'full';
+  private autoPose = true;
+  private poseMs: number[] = [];
+  private poseDecided = false;
 
   /**
    * Placa de vídeo fraca (ou emulada) pode ser mais lenta que o processador:
@@ -141,7 +158,28 @@ export class VisionSystem {
     // O worker cria os modelos novos antes de largar os antigos; se falhar, continua com os antigos.
     this.workerState = 'carregando';
     this.busy = false;
-    this.worker.postMessage({ type: 'init', base: this.base(), delegate: d, strict: true });
+    this.worker.postMessage({ type: 'init', base: this.base(), delegate: d, pose: this.poseModel ?? this.wantPose, strict: true });
+  }
+
+  /**
+   * Depois de escolher placa ou processador: se a análise completa ainda
+   * passar de 55 ms (menos de ~18 por segundo), troca o modelo do corpo pelo
+   * leve. Preciso e lento perde golpes; leve e rápido acompanha melhor.
+   */
+  private checkPoseModel(ms: number): void {
+    if (!this.autoPose || this.poseDecided || this.workerState !== 'pronto' || this.poseModel !== 'full') return;
+    if (this.autoDelegate && this.delegateTries < 2) return;
+    this.poseMs.push(ms);
+    if (this.poseMs.length < 20) return;
+    const sorted = [...this.poseMs].sort((a, b) => a - b);
+    const med = sorted[Math.floor(sorted.length / 2)];
+    this.poseMs = [];
+    this.poseDecided = true;
+    if (med > 55 && this.worker) {
+      this.workerState = 'carregando';
+      this.busy = false;
+      this.worker.postMessage({ type: 'init', base: this.base(), delegate: this.delegate ?? this.wantDelegate, pose: 'lite', strict: true });
+    }
   }
 
   async start(deviceId = ''): Promise<void> {
@@ -158,6 +196,9 @@ export class VisionSystem {
     this.human.reset();
     this.paddle.reset();
     this.motion.reset();
+    this.cropState = null;
+    this.cropMiss = 0;
+    this.prevWrist = null;
   }
 
   setProfile(p: CalibrationProfile, calibrated: boolean): void {
@@ -165,6 +206,79 @@ export class VisionSystem {
     this.calibrated = calibrated;
     this.human.reset();
     this.paddle.reset();
+    this.cropState = null;
+  }
+
+  private lutA = '';
+  private lutB = '';
+  private luts: { a: Uint8Array; b: Uint8Array } | null = null;
+
+  /** Detector de cor treinado na calibração (decodificado uma vez por perfil). */
+  private currentLuts(): { a: Uint8Array; b: Uint8Array } | null {
+    const c = this.profile.colorLut;
+    if (!c) {
+      this.lutA = this.lutB = '';
+      this.luts = null;
+      return null;
+    }
+    if (c.a !== this.lutA || c.b !== this.lutB) {
+      this.lutA = c.a;
+      this.lutB = c.b;
+      const a = decodeLut(c.a), b = decodeLut(c.b);
+      this.luts = a && b ? { a, b } : null;
+    }
+    return this.luts;
+  }
+
+  private cropState: { cx: number; cy: number; side: number } | null = null;
+  private cropMiss = 0;
+  private prevWrist: { x: number; y: number; t: number } | null = null;
+
+  /**
+   * Recorte ampliado em volta do punho da raquete (na imagem da câmera em
+   * resolução cheia): de longe a mão ocupa poucos pixels e o detector de mãos
+   * falha; no recorte ela aparece 2 a 3 vezes maior. Segue o punho com uma
+   * pequena antecipação do movimento. Se a mão some do recorte por 3 quadros,
+   * um quadro procura na imagem inteira para reencontrar.
+   */
+  private cropRect(aspect: number, now: number): Rect | null {
+    const st = this.latest;
+    const body = st?.body;
+    const w = body?.img.paddleWrist;
+    if (!body?.present || !w || (w.v ?? 0) < 0.3) {
+      this.cropState = null;
+      return null;
+    }
+    if (this.cropMiss >= 3) {
+      this.cropMiss = 0;
+      this.cropState = null;
+      return null;
+    }
+    const maxSide = Math.min(0.6, aspect);
+    const side = THREE.MathUtils.clamp(2.2 * body.img.shoulderW, 0.2, maxSide);
+    // Centro entre o punho e a lâmina prevista, adiantado pelo movimento do punho.
+    let cx = w.x, cy = w.y;
+    const pred = st?.paddle?.present ? st.paddle.predicted : null;
+    if (pred) {
+      cx = (w.x + pred.x) / 2;
+      cy = (w.y + pred.y) / 2;
+    }
+    const pw = this.prevWrist;
+    const tw = (st?.result.t ?? now) / 1000;
+    if (pw && tw > pw.t && tw - pw.t < 0.2) {
+      const lead = THREE.MathUtils.clamp(now / 1000 - tw, 0, 0.1);
+      cx += THREE.MathUtils.clamp(((w.x - pw.x) / (tw - pw.t)) * lead, -0.08, 0.08);
+      cy += THREE.MathUtils.clamp(((w.y - pw.y) / (tw - pw.t)) * lead, -0.08, 0.08);
+    }
+    const prev = this.cropState;
+    const cs = prev
+      ? { cx: prev.cx + (cx - prev.cx) * 0.7, cy: prev.cy + (cy - prev.cy) * 0.7, side: prev.side + (side - prev.side) * 0.15 }
+      : { cx, cy, side };
+    this.cropState = cs;
+    const sw = cs.side, sh = cs.side / aspect;
+    const x0 = THREE.MathUtils.clamp(cs.cx - sw / 2, 0, 1 - sw);
+    const y0 = THREE.MathUtils.clamp(cs.cy - sh / 2, 0, 1 - sh);
+    return [x0, y0, x0 + sw, y0 + sh];
   }
 
   /** Pede medidas extras no próximo quadro (brilho, amostra de cor, cobertura). */
@@ -173,8 +287,7 @@ export class VisionSystem {
   }
 
   private roi(): [number, number, number, number] | null {
-    const r = this.latest?.result;
-    const w = r?.pose?.image[this.profile.paddleWrist];
+    const w = this.latest?.body?.img.paddleWrist ?? this.latest?.result.pose?.image[this.profile.paddleWrist];
     if (!w || (w.v ?? 0) < 0.3) return null;
     return [w.x - 0.22, w.y - 0.3, w.x + 0.22, w.y + 0.22];
   }
@@ -186,11 +299,21 @@ export class VisionSystem {
     if (!v.videoWidth) return;
     this.busy = true;
     this.busySince = performance.now();
+    const vw = v.videoWidth, vh = v.videoHeight;
     const w = 640;
-    const h = Math.round((w * v.videoHeight) / v.videoWidth);
+    const h = Math.round((w * vh) / vw);
+    const rect = this.cropRect(vh / vw, performance.now());
     let bitmap: ImageBitmap;
+    let crop: FrameRequest['crop'] = null;
     try {
-      bitmap = await createImageBitmap(v, { resizeWidth: w, resizeHeight: h, resizeQuality: 'low' });
+      // Os dois começam na mesma tarefa: o mesmo quadro do vídeo vai para a imagem inteira e para o recorte.
+      const full = createImageBitmap(v, { resizeWidth: w, resizeHeight: h, resizeQuality: 'low' });
+      const part = rect
+        ? createImageBitmap(v, rect[0] * vw, rect[1] * vh, (rect[2] - rect[0]) * vw, (rect[3] - rect[1]) * vh, { resizeWidth: CROP_PX, resizeHeight: CROP_PX, resizeQuality: 'medium' }).catch(() => null)
+        : Promise.resolve(null);
+      const [b, c] = await Promise.all([full, part]);
+      bitmap = b;
+      if (c && rect) crop = { bitmap: c, rect };
     } catch (err) {
       this.busy = false;
       this.lastError = String(err);
@@ -200,8 +323,18 @@ export class VisionSystem {
     const extra: Extra = {};
     for (const p of pending) Object.assign(extra, p.extra);
     this.pendingResolvers.set(this.frameId + 1, pending.map((p) => p.resolve));
-    const req: FrameRequest = { type: 'frame', id: ++this.frameId, t, bitmap, models: { a: this.profile.red, b: this.profile.black }, roi: extra.sample || extra.coverage ? null : this.roi(), ...extra };
-    this.worker.postMessage(req, [bitmap]);
+    const req: FrameRequest = {
+      type: 'frame',
+      id: ++this.frameId,
+      t,
+      bitmap,
+      models: { a: this.profile.red, b: this.profile.black },
+      luts: this.currentLuts(),
+      roi: extra.sample || extra.coverage ? null : this.roi(),
+      crop,
+      ...extra,
+    };
+    this.worker.postMessage(req, crop ? [bitmap, crop.bitmap] : [bitmap]);
   }
   private pendingResolvers = new Map<number, ((r: FrameResult) => void)[]>();
 
@@ -213,7 +346,15 @@ export class VisionSystem {
     this.latencies.push(now - r.t);
     if (this.latencies.length > 30) this.latencies.shift();
     this.checkDelegate(r.ms.total);
+    this.checkPoseModel(r.ms.total);
+    if (r.handCrop) {
+      // A mão sumiu do recorte? Depois de 3 quadros procura na imagem inteira.
+      const wImg = r.pose?.image[this.profile.paddleWrist];
+      this.cropMiss = pickHand(r.hands, wImg, 0.14) ? 0 : this.cropMiss + 1;
+    }
     const body = this.human.update(r, this.profile, this.reach);
+    const bw = body?.present ? body.img.paddleWrist : null;
+    if (bw) this.prevWrist = { x: bw.x, y: bw.y, t: r.t / 1000 };
     const paddle = this.paddle.update(r, body, this.profile);
     const stroke = this.motion.update(paddle, body);
     this.latest = { result: r, body, paddle, stroke };

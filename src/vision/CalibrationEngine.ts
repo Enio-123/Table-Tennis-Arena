@@ -1,8 +1,11 @@
 import * as THREE from 'three';
 import { modelFromStats, type ColorModel, type HSVStats } from './ColorSegmenter';
+import { encodeLut, NBINS, shrinkRect, trainPair, type Rect } from './ColorLearner';
+import { GripLearner } from './GripModel';
 import type { TrackState } from './VisionSystem';
-import { DEFAULT_PROFILE, type CalibrationProfile } from './profile';
+import { DEFAULT_PROFILE, expectedBladeMajor, type CalibrationProfile } from './profile';
 import { P } from './HumanTrackingEngine';
+import type { FrameRequest } from './protocol';
 
 export type StepId =
   | 'camera'
@@ -30,6 +33,9 @@ export interface StepInfo {
 }
 
 export const SAMPLE_BOX: [number, number, number, number] = [0.42, 0.3, 0.58, 0.58];
+/** Borracha = miolo do quadrado; fundo = tudo fora de um quadrado bem maior (a lâmina pode passar da borda). */
+export const SAMPLE_POS: Rect = shrinkRect(SAMPLE_BOX, 0.7);
+export const SAMPLE_EXCLUDE: Rect = shrinkRect(SAMPLE_BOX, 2.0);
 
 export const STEPS: StepInfo[] = [
   { id: 'camera', title: 'Câmera', instr: 'Coloque a webcam em cima ou embaixo da tela, de frente para você. Vamos medir resolução e quadros por segundo.', required: true },
@@ -38,9 +44,9 @@ export const STEPS: StepInfo[] = [
   { id: 'altura', title: 'Sua altura', instr: 'Informe sua altura. Ela ajusta a altura dos seus braços em relação à mesa virtual.', required: false },
   { id: 'distancia', title: 'Distância', instr: 'Fique parado na posição de jogo, de frente para a câmera, por 2 segundos.', required: true },
   { id: 'mao', title: 'Mão da raquete', instr: 'Levante a mão que segura a raquete acima da cabeça e segure por 1 segundo.', required: true },
-  { id: 'cor-forehand', title: 'Face do forehand', instr: 'Mostre a face do forehand (a do lado do polegar) de frente para a câmera, dentro do quadrado, perto da câmera.', required: true, box: SAMPLE_BOX },
-  { id: 'cor-backhand', title: 'Face do backhand', instr: 'Agora vire a raquete e mostre a outra face dentro do quadrado. Depois esconda a raquete atrás das costas por 2 segundos.', required: true, box: SAMPLE_BOX },
-  { id: 'tamanho', title: 'Tamanho da raquete', instr: 'Volte para a posição de jogo e segure a raquete de frente para a câmera, ao lado do rosto.', required: false },
+  { id: 'cor-forehand', title: 'Face do forehand', instr: 'Mostre a face do forehand (a do lado do polegar) de frente para a câmera, enchendo o quadrado. Não precisa trocar de roupa nem esconder a raquete: o jogo aprende o seu fundo sozinho.', required: true, box: SAMPLE_BOX },
+  { id: 'cor-backhand', title: 'Face do backhand', instr: 'Agora vire a raquete e mostre a outra face, enchendo o quadrado.', required: true, box: SAMPLE_BOX },
+  { id: 'tamanho', title: 'Tamanho e pegada', instr: 'Volte para a posição de jogo e segure a raquete parada, de frente para a câmera, ao lado do rosto. O jogo mede o tamanho dela e aprende a sua pegada.', required: false },
   { id: 'area', title: 'Área de jogo', instr: 'Dê um passo grande para a esquerda e depois para a direita, até o limite do seu espaço.', required: false },
   { id: 'mesa', title: 'Altura da mesa', instr: 'Segure a raquete parada na altura da cintura, como se ela estivesse na borda da mesa.', required: false },
   { id: 'movimento', title: 'Teste de movimento', instr: 'Faça 5 forehands e 5 backhands no ar, no seu ritmo de jogo.', required: false },
@@ -63,6 +69,22 @@ export interface CameraInfo {
   delegate: string;
   label: string;
   id: string;
+  /** Modelo do corpo em uso (full = preciso, lite = leve). */
+  poseModel?: string;
+}
+
+/** Medidas extras que um passo pede ao worker. */
+export type CalibrationWants = Pick<FrameRequest, 'luma' | 'sample' | 'coverage' | 'hist'>;
+
+/** Tempo tentando ler a cor antes de liberar o passo com aviso (o jogo segue pela mão). */
+const COLOR_GIVE_UP_S = 15;
+
+function addInto(dst: Float32Array, src: Float32Array): void {
+  for (let i = 0; i < dst.length; i++) dst[i] += src[i];
+}
+
+function pct(x: number, digits = 0): string {
+  return `${(x * 100).toFixed(digits).replace('.', ',')}%`;
 }
 
 function median(a: number[]): number {
@@ -74,9 +96,9 @@ function median(a: number[]): number {
 /** Estatística de amostra de cor: consistente o bastante para virar modelo? */
 export function sampleIsUsable(st: HSVStats): boolean {
   if (st.count < 50) return false;
-  const dark = st.val < 0.32 && st.sat < 0.45;
-  if (dark) return st.valStd < 0.14;
-  return st.sat > 0.35 && st.hueSpread < 28;
+  const dark = st.val < 0.34 && st.sat < 0.45;
+  if (dark) return st.valStd < 0.15;
+  return st.sat > 0.35 && st.hueSpread < 30;
 }
 
 /** As duas faces precisam ser distinguíveis pela cor. */
@@ -97,10 +119,20 @@ export class CalibrationEngine {
   readonly results: Partial<Record<StepId, StepStatus>> = {};
   profile: CalibrationProfile;
   heightCm: number;
-  private acc: { t0: number; vals: number[]; vals2: number[]; extra: number[]; good: number; total: number; strokes0: number } = this.freshAcc();
+  private acc: { t0: number; vals: number[]; vals2: number[]; extra: number[]; good: number; total: number; strokes0: number; seen: number; done: StepEval | null } = this.freshAcc();
   private fhModel: ColorModel | null = null;
-  private bhModel: ColorModel | null = null;
-  private hidePhase: { t0: number; cov: number[] } | null = null;
+  /** Histogramas para treinar o detector de cor: borracha de cada face e fundo (roupa, pele, parede). */
+  private posFh = new Float32Array(NBINS);
+  private posBh = new Float32Array(NBINS);
+  private neg = new Float32Array(NBINS);
+  private nPosFh = 0;
+  private nPosBh = 0;
+  private nNeg = 0;
+  /** Votos sobre o sinal da palma (+ confirma, - inverte), com o forehand virado para a câmera. */
+  private palmVotes = 0;
+  private gripHand = new GripLearner();
+  private gripPose = new GripLearner();
+  private lastState: TrackState | null = null;
   private now = 0;
 
   constructor(base: CalibrationProfile | null) {
@@ -109,7 +141,7 @@ export class CalibrationEngine {
   }
 
   private freshAcc() {
-    return { t0: -1, vals: [] as number[], vals2: [] as number[], extra: [] as number[], good: 0, total: 0, strokes0: 0 };
+    return { t0: -1, vals: [] as number[], vals2: [] as number[], extra: [] as number[], good: 0, total: 0, strokes0: 0, seen: 0, done: null as StepEval | null };
   }
 
   get step(): StepInfo {
@@ -119,7 +151,15 @@ export class CalibrationEngine {
   go(i: number): void {
     this.index = THREE.MathUtils.clamp(i, 0, STEPS.length - 1);
     this.acc = this.freshAcc();
-    this.hidePhase = null;
+    // Refazer uma face recomeça só a amostra dela (o fundo aprendido continua valendo).
+    if (this.step.id === 'cor-forehand') {
+      this.posFh.fill(0);
+      this.nPosFh = 0;
+      this.palmVotes = 0;
+    } else if (this.step.id === 'cor-backhand') {
+      this.posBh.fill(0);
+      this.nPosBh = 0;
+    }
   }
 
   next(): void {
@@ -157,16 +197,109 @@ export class CalibrationEngine {
     p.heightCm = this.heightCm;
     p.hipHeight = Math.round(this.heightCm * 0.53) / 100;
     p.steps = { ...(this.results as Record<string, StepStatus>) };
+    const t = this.results.tamanho;
+    if (t !== 'ok' && t !== 'aviso') p.bladeMajor0 = expectedBladeMajor(p.d0, p.hfov);
+    // Treina de novo com todo o fundo visto (inclusive na posição de jogo) e guarda a pegada.
+    this.trainColor();
+    this.saveGrips();
     return p;
+  }
+
+  /**
+   * Treina o detector de cor com o que foi visto até agora. Face "a" = a
+   * colorida (ou a do forehand se as duas forem coloridas), "b" = a preta.
+   * Face sem amostra fica desligada (o jogo segue pela mão).
+   */
+  trainColor(): CalibrationProfile['colorLut'] | null {
+    const okF = this.nPosFh >= 200, okB = this.nPosBh >= 200;
+    if ((!okF && !okB) || this.nNeg < 2000) return null;
+    const empty = new Float32Array(NBINS);
+    const fhIsA = this.profile.forehand === 'red';
+    const posA = fhIsA ? (okF ? this.posFh : empty) : okB ? this.posBh : empty;
+    const posB = fhIsA ? (okB ? this.posBh : empty) : okF ? this.posFh : empty;
+    const res = trainPair(posA, posB, this.neg);
+    this.profile.colorLut = { a: encodeLut(res.a.lut), b: encodeLut(res.b.lut), tprA: res.a.tpr, fprA: res.a.fpr, tprB: res.b.tpr, fprB: res.b.fpr };
+    return this.profile.colorLut;
+  }
+
+  /** Grava a pegada aprendida (quando as observações concordam entre si). */
+  saveGrips(): { hand: boolean; pose: boolean } {
+    const h = this.gripHand.result(), p = this.gripPose.result();
+    if (h) this.profile.gripHand = h.grip;
+    if (p) this.profile.gripPose = p.grip;
+    return { hand: !!h, pose: !!p };
+  }
+
+  /** Junta as observações da pegada com a raquete parada e bem vista. */
+  private learnGrip(s: TrackState | null): void {
+    const ps = s?.paddle;
+    if (!ps?.present || !ps.gripObs || ps.velocity.length() > 0.6) return;
+    if (ps.gripObs.hand) this.gripHand.push(ps.gripObs.hand);
+    if (ps.gripObs.pose) this.gripPose.push(ps.gripObs.pose);
+  }
+
+  /** Fundo visto na posição de jogo (a região da raquete fica de fora no worker). */
+  private learnBackground(s: TrackState | null): void {
+    const h = s?.result.hist;
+    if (!h || h.pos) return;
+    addInto(this.neg, h.neg);
+    this.nNeg += h.nneg;
+  }
+
+  /** Regiões a deixar de fora do fundo na posição de jogo: em volta do punho da raquete e da mancha achada. */
+  private paddleExclusion(): Rect[] | null {
+    const s = this.lastState;
+    const w = s?.body?.present ? s.body.img.paddleWrist : null;
+    if (!w || (w.v ?? 0) < 0.6) return null;
+    const ex: Rect[] = [[w.x - 0.2, w.y - 0.25, w.x + 0.2, w.y + 0.25]];
+    const b = s?.paddle?.blob;
+    if (b) ex.push([b.bbox[0] - 0.05, b.bbox[1] - 0.08, b.bbox[2] + 0.05, b.bbox[3] + 0.08]);
+    return ex;
   }
 
   private set(status: StepStatus): void {
     this.results[this.step.id] = status;
   }
 
+  /**
+   * Treina o detector com as duas faces e o fundo e diz quanto ele acerta.
+   * Nunca reprova: se uma face se confunde com a roupa ou o fundo, o jogo
+   * passa a confiar mais na mão e no punho para ela.
+   */
+  private colorVerdict(base: [string, string][]): StepEval {
+    const lut = this.trainColor();
+    const measures = [...base];
+    if (!lut) {
+      this.set('aviso');
+      return { status: 'aviso', message: 'Faces lidas, mas faltou imagem do fundo para treinar o detector. O jogo usa a mão e o punho; refaça este passo se quiser a cor.', measures, progress: 1 };
+    }
+    const nameA = this.profile.forehand === 'red' ? 'forehand' : 'backhand';
+    const nameB = this.profile.forehand === 'red' ? 'backhand' : 'forehand';
+    measures.push(
+      [`Borracha do ${nameA} reconhecida`, pct(lut.tprA)],
+      [`Borracha do ${nameB} reconhecida`, pct(lut.tprB)],
+      ['Fundo confundido com borracha', pct(Math.max(lut.fprA, lut.fprB), 2)],
+    );
+    const weak: string[] = [];
+    if (lut.tprA < 0.5) weak.push(this.profile.forehand === 'red' ? 'do forehand' : 'do backhand');
+    if (lut.tprB < 0.5) weak.push(this.profile.forehand === 'red' ? 'do backhand' : 'do forehand');
+    if (!weak.length) {
+      this.set('ok');
+      return { status: 'ok', message: 'As duas faces foram aprendidas e o detector já conhece o seu fundo.', measures, progress: 1 };
+    }
+    this.set('aviso');
+    return {
+      status: 'aviso',
+      message: `A borracha ${weak.join(' e ')} tem a mesma cor de coisas da sua roupa ou do fundo. Sem problema: para ela o jogo usa mais a mão e o punho.`,
+      measures,
+      progress: 1,
+    };
+  }
+
   /** Alimenta o passo atual com um quadro analisado. */
   feed(s: TrackState | null, cam: CameraInfo, t: number): StepEval {
     this.now = t;
+    this.lastState = s;
     const a = this.acc;
     if (a.t0 < 0) a.t0 = t;
     const elapsed = t - a.t0;
@@ -182,6 +315,7 @@ export class CalibrationEngine {
           ['Analisados por segundo', cam.processedFps ? cam.processedFps.toFixed(0) : '—'],
           ['Atraso da análise', cam.latencyMs ? `${cam.latencyMs.toFixed(0)} ms` : '—'],
           ['Processamento', cam.delegate === 'GPU' ? 'Placa de vídeo' : cam.delegate === 'CPU' ? 'Processador' : '—'],
+          ['Modelo do corpo', cam.poseModel === 'full' ? 'preciso' : cam.poseModel === 'lite' ? 'leve (computador mais lento)' : '—'],
         ];
         if (elapsed < 2.5 || !cam.fps) return { status: 'medindo', message: 'Medindo a câmera...', measures, progress: Math.min(1, elapsed / 2.5) };
         const small = Math.min(cam.width, cam.height) < 360;
@@ -258,6 +392,7 @@ export class CalibrationEngine {
         this.profile.d0 = d;
         this.profile.shoulder0 = sw;
         this.profile.x0 = median(a.vals2);
+        if (this.results.tamanho !== 'ok' && this.results.tamanho !== 'aviso') this.profile.bladeMajor0 = expectedBladeMajor(d, this.profile.hfov);
         if (d >= 1.3 && d <= 3.2) {
           this.set('ok');
           return { status: 'ok', message: 'Distância boa. (Estimada: uma câmera só não mede profundidade exata.)', measures, progress: 1 };
@@ -294,59 +429,75 @@ export class CalibrationEngine {
       case 'cor-backhand': {
         const fh = this.step.id === 'cor-forehand';
         const st = r?.sample;
+        if (a.done) return a.done;
         const measures: [string, string][] = [];
         if (st) {
-          const dark = st.val < 0.32 && st.sat < 0.45;
+          const dark = st.val < 0.34 && st.sat < 0.45;
           measures.push(['Cor vista', dark ? 'preta' : `colorida (matiz ${st.hue.toFixed(0)}°)`], ['Saturação', st.sat.toFixed(2)], ['Brilho', st.val.toFixed(2)]);
         }
-        if (!fh && this.bhModel && this.hidePhase) {
-          // Raquete escondida: mede quanta coisa no fundo tem a cor das borrachas.
-          if (r?.coverage) this.hidePhase.cov.push(Math.max(r.coverage.a, r.coverage.b));
-          const cov = median(this.hidePhase.cov);
-          measures.push(['Fundo com a cor da borracha', this.hidePhase.cov.length ? `${(cov * 100).toFixed(2)}%` : '—']);
-          if (t - this.hidePhase.t0 < 2.2 || this.hidePhase.cov.length < 5) return { status: 'medindo', message: 'Esconda a raquete atrás das costas...', measures, progress: Math.min(1, (t - this.hidePhase.t0) / 2.2) };
-          if (cov < 0.006) {
-            this.set('ok');
-            return { status: 'ok', message: 'As duas faces foram aprendidas e o fundo não confunde.', measures, progress: 1 };
+        if (body?.present) a.seen = Math.max(a.seen, elapsed);
+        const usable = !!st && sampleIsUsable(st);
+        if (usable) {
+          a.vals.push(1);
+          const hst = r?.hist;
+          if (hst?.pos) {
+            addInto(fh ? this.posFh : this.posBh, hst.pos);
+            if (fh) this.nPosFh += hst.npos;
+            else this.nPosBh += hst.npos;
           }
-          if (cov < 0.02) {
-            this.set('aviso');
-            return { status: 'aviso', message: 'Há pequenos objetos no fundo com a cor da borracha. Se puder, tire-os da imagem.', measures, progress: 1 };
+          // Fundo só com a raquete dentro do quadrado (assim a borracha não entra como fundo).
+          if (hst) {
+            addInto(this.neg, hst.neg);
+            this.nNeg += hst.nneg;
           }
-          this.set('falhou');
-          return { status: 'falhou', message: 'O fundo tem muita coisa da cor da borracha (roupa, parede, objetos). Troque de lugar ou de roupa e refaça.', measures, progress: 1 };
-        }
-        if (st && sampleIsUsable(st)) a.vals.push(1);
-        else a.vals = [];
+          const pn = s?.paddle?.palmNormal;
+          if (fh && pn) this.palmVotes += pn.z < -0.2 ? 1 : pn.z > 0.2 ? -1 : 0;
+        } else a.vals = [];
         const need = Math.max(6, Math.round(cam.processedFps * 0.8));
-        if (st && a.vals.length >= need) {
-          const model = modelFromStats(st);
+        if (usable && a.vals.length >= need) {
+          const model = modelFromStats(st!);
+          const colored = model.kind === 'cor';
           if (fh) {
             this.fhModel = model;
-            const colored = model.kind === 'cor';
             this.profile.forehand = colored ? 'red' : 'black';
             if (colored) this.profile.red = model;
             else this.profile.black = model;
-            // Confere o sinal da normal da palma: com o forehand para a câmera ela aponta para -Z.
-            const ps = s?.paddle;
-            if (ps?.present && ps.source !== 'cor') {
-              const fhN = this.profile.forehand === 'red' ? ps.normal : ps.normal.clone().negate();
-              if (fhN.z > 0.2) this.profile.palmSign = (this.profile.palmSign * -1) as 1 | -1;
-            }
+            // Com o forehand virado para a câmera, a normal da palma tem que apontar para a câmera (-Z).
+            if (this.palmVotes <= -3) this.profile.palmSign = (this.profile.palmSign * -1) as 1 | -1;
             this.set('ok');
-            return { status: 'ok', message: `Forehand: borracha ${colored ? 'colorida' : 'preta'} aprendida.`, measures, progress: 1 };
+            a.done = { status: 'ok', message: `Forehand: borracha ${colored ? 'colorida' : 'preta'} aprendida.`, measures, progress: 1 };
+            return a.done;
           }
-          if (!this.fhModel) return { status: 'falhou', message: 'Faça antes o passo da face do forehand.', measures, progress: 0 };
-          if (!modelsDistinct(this.fhModel, model)) return { status: 'medindo', message: 'Essa face parece da mesma cor da outra. Vire a raquete e mostre a outra face.', measures, progress: 0 };
-          this.bhModel = model;
-          if (model.kind === 'cor') this.profile.red = model;
+          if (this.fhModel && !modelsDistinct(this.fhModel, model)) {
+            // Mostrou a mesma face de novo: joga fora essa amostra.
+            this.posBh.fill(0);
+            this.nPosBh = 0;
+            a.vals = [];
+            return { status: 'medindo', message: 'Essa face parece da mesma cor da outra. Vire a raquete e mostre a outra face.', measures, progress: 0 };
+          }
+          if (!this.fhModel) this.profile.forehand = colored ? 'black' : 'red';
+          if (this.fhModel && colored && this.fhModel.kind === 'cor') this.profile.black = model;
+          else if (colored) this.profile.red = model;
           else this.profile.black = model;
-          this.hidePhase = { t0: t, cov: [] };
-          return { status: 'medindo', message: 'Agora esconda a raquete atrás das costas...', measures, progress: 0 };
+          return (a.done = this.colorVerdict(measures));
         }
-        return { status: 'medindo', message: st ? 'Encha o quadrado com a face da raquete, bem de frente.' : 'Aguardando imagem...', measures, progress: a.vals.length / need };
+        if (a.seen >= COLOR_GIVE_UP_S && this.results[this.step.id] !== 'ok') {
+          // Não trava a calibração: libera com aviso e continua tentando ler a cor.
+          this.set('aviso');
+          if (!fh) this.trainColor();
+          return {
+            status: 'aviso',
+            message: 'Não consegui ler a cor dessa face. Pode seguir: o jogo acompanha a raquete pela mão e pelo punho. Se quiser, continue mostrando a borracha, enchendo o quadrado e sem reflexo de luz.',
+            measures,
+            progress: 1,
+          };
+        }
+        return { status: 'medindo', message: st ? (usable ? 'Segure assim...' : 'Encha o quadrado com a face da raquete, bem de frente.') : 'Aguardando imagem...', measures, progress: a.vals.length / need };
       }
       case 'tamanho': {
+        if (a.done) return a.done;
+        this.learnBackground(s);
+        this.learnGrip(s);
         const ps = s?.paddle;
         const blob = ps?.blob;
         const nose = r?.pose?.image[P.nose];
@@ -357,20 +508,25 @@ export class CalibrationEngine {
         }
         const major = median(a.vals);
         const ratio = median(a.vals2);
+        const grips = Math.max(this.gripHand.count, this.gripPose.count);
         const measures: [string, string][] = [
           ['Lâmina na imagem', major ? `${major.toFixed(1)} px` : '—'],
           ['Lâmina / ombros', ratio ? ratio.toFixed(2) : '—'],
+          ['Pegada', grips >= 8 ? 'vista' : `${grips} de 8 amostras`],
         ];
         const need = Math.max(8, Math.round(cam.processedFps));
         if (a.vals.length < need) return { status: 'medindo', message: nearFace ? 'Segure parado...' : 'Segure a raquete de frente, ao lado do rosto.', measures, progress: a.vals.length / need };
         this.profile.bladeMajor0 = major;
+        this.trainColor();
+        const learned = this.saveGrips();
+        const grip = learned.hand || learned.pose ? ' Pegada aprendida.' : '';
         const expected = 0.158 / (0.23 * (this.heightCm / 100));
         if (Math.abs(ratio - expected) / expected < 0.45) {
           this.set('ok');
-          return { status: 'ok', message: 'Tamanho da raquete medido.', measures, progress: 1 };
+          return (a.done = { status: 'ok', message: `Tamanho da raquete medido.${grip}`, measures, progress: 1 });
         }
         this.set('aviso');
-        return { status: 'aviso', message: 'Medida estranha (a mão pode estar cobrindo a borracha). O jogo usa o valor medido; refaça se a profundidade ficar ruim.', measures, progress: 1 };
+        return (a.done = { status: 'aviso', message: `Medida estranha (a mão pode estar cobrindo a borracha). O jogo usa o valor medido; refaça se a profundidade ficar ruim.${grip}`, measures, progress: 1 });
       }
       case 'area': {
         if (body?.present) {
@@ -390,6 +546,9 @@ export class CalibrationEngine {
         return { status: span >= 0.25 ? 'aviso' : 'falhou', message: 'Pouco espaço para os lados. O alcance foi aumentado; se puder, afaste móveis.', measures, progress: 1 };
       }
       case 'mesa': {
+        if (a.done) return a.done;
+        this.learnBackground(s);
+        this.learnGrip(s);
         const ps = s?.paddle;
         if (ps?.present && ps.velocity.length() < 0.35) a.vals.push(ps.center.y - this.profile.yOffset);
         else if (ps?.present) a.vals = [];
@@ -399,8 +558,10 @@ export class CalibrationEngine {
         if (a.vals.length < need) return { status: 'medindo', message: 'Segure a raquete parada na altura da cintura...', measures, progress: a.vals.length / need };
         this.profile.yOffset = THREE.MathUtils.clamp(0.86 - y, -0.3, 0.3);
         measures.push(['Correção aplicada', `${(this.profile.yOffset * 100).toFixed(0)} cm`]);
+        this.trainColor();
+        this.saveGrips();
         this.set(Math.abs(this.profile.yOffset) < 0.2 ? 'ok' : 'aviso');
-        return { status: Math.abs(this.profile.yOffset) < 0.2 ? 'ok' : 'aviso', message: 'Mesa virtual alinhada com a sua cintura.', measures, progress: 1 };
+        return (a.done = { status: Math.abs(this.profile.yOffset) < 0.2 ? 'ok' : 'aviso', message: 'Mesa virtual alinhada com a sua cintura.', measures, progress: 1 });
       }
       case 'movimento': {
         if (a.total === 0) a.strokes0 = -1;
@@ -420,21 +581,26 @@ export class CalibrationEngine {
           return { status: 'ok', message: 'Rastreamento pronto para jogar.', measures, progress: 1 };
         }
         this.set(strokes >= 3 || tracked >= 0.5 ? 'aviso' : 'falhou');
-        return { status: strokes >= 3 || tracked >= 0.5 ? 'aviso' : 'falhou', message: 'O rastreamento perdeu a raquete muitas vezes. Mais luz e a borracha virada para a câmera ajudam.', measures, progress: 1 };
+        return { status: strokes >= 3 || tracked >= 0.5 ? 'aviso' : 'falhou', message: 'O rastreamento perdeu a raquete muitas vezes. Mais luz na sua frente e a mão da raquete sempre visível ajudam.', measures, progress: 1 };
       }
     }
     return { status: 'medindo', message: '', measures: [], progress: 0 };
   }
 
   /** O que pedir ao worker no próximo quadro para este passo. */
-  wants(): { luma?: boolean; sample?: [number, number, number, number]; coverage?: boolean } {
+  wants(): CalibrationWants {
     switch (this.step.id) {
       case 'luz':
         return { luma: true };
       case 'cor-forehand':
-        return { sample: SAMPLE_BOX };
       case 'cor-backhand':
-        return this.hidePhase ? { coverage: true } : { sample: SAMPLE_BOX };
+        return this.acc.done ? {} : { sample: SAMPLE_BOX, hist: { pos: SAMPLE_POS, exclude: [SAMPLE_EXCLUDE] } };
+      case 'tamanho':
+      case 'mesa': {
+        if (this.acc.done) return {};
+        const ex = this.paddleExclusion();
+        return ex ? { hist: { pos: null, exclude: ex } } : {};
+      }
       default:
         return {};
     }

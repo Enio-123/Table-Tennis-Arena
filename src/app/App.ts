@@ -31,7 +31,7 @@ import type { Player } from '../game/Referee';
 import type { Room, StartInfo } from '../net/Room';
 import type { OnlineChoice } from '../ui/roomsScreen';
 
-export const VERSION = 'v1.0';
+export const VERSION = 'v1.1';
 
 /** Pontos de extensão: câmera/calibração e salas online entram aqui. */
 export interface AppModules {

@@ -8,14 +8,14 @@ Simulador de tênis de mesa 3D no navegador, em primeira pessoa, controlado pela
 
 - Computador com Chrome ou Edge atualizados (WebGL 2 e WebAssembly).
 - Webcam (720p a 30 quadros por segundo é o mínimo recomendado).
-- Raquete com borracha vermelha de um lado e preta do outro (a detecção usa as duas cores).
+- Raquete de verdade. A detecção segue principalmente a sua mão; a cor das borrachas (normalmente vermelha e preta) é uma pista extra e é aprendida na calibração, sem trocar de roupa.
 - Espaço de uns 2 m na frente da câmera e boa luz vindo da frente.
 
 Sem câmera dá para jogar tudo no **mouse** (o toque é assistido e isso aparece no relatório).
 
 ## Como jogar com a câmera
 
-1. Menu > **Calibração** (12 passos, uns 2 minutos). Ela mede a câmera, a luz, o seu enquadramento, a sua distância, qual mão segura a raquete, as cores das duas faces, o tamanho da raquete, a sua área de jogo e a altura da mesa, e termina com um teste de golpes no ar. Passos obrigatórios só aprovam com medidas reais.
+1. Menu > **Calibração** (12 passos, uns 2 minutos). Ela mede a câmera, a luz, o seu enquadramento, a sua distância, qual mão segura a raquete, as cores das duas faces (o detector de cor é treinado com o seu quarto: não precisa esconder a raquete nem trocar de roupa), o tamanho da raquete e a sua pegada, a sua área de jogo e a altura da mesa, e termina com um teste de golpes no ar. Passos obrigatórios só aprovam com medidas reais; a cor nunca reprova sozinha, porque a raquete também é seguida pela mão.
 2. Menu > **Jogar** > Controle: **Câmera + raquete**.
 3. A raquete virtual segue a sua. O toque na bola acontece quando a bola cruza o plano da lâmina rastreada; a saída vem da física, com a velocidade e o ângulo medidos da sua raquete.
 4. **Saque:** jogue a bola para cima com a mão livre (ou aperte espaço) e bata na descida.

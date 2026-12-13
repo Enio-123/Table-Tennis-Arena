@@ -85,6 +85,7 @@ export function openCalibration(vision: VisionSystem, host: CalibrationHost): vo
     delegate: vision.delegate ?? '',
     label: vision.camera.label,
     id: vision.camera.deviceId,
+    poseModel: vision.poseModel ?? '',
   });
 
   function render(): void {

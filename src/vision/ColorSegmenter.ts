@@ -4,6 +4,8 @@
  * numa região de interesse, maior mancha conectada e momentos de imagem para
  * centro, área, eixos e ângulo da elipse.
  */
+import { ACCEPT, binOf } from './ColorLearner';
+
 export interface ColorModel {
   /** Matiz central (0..360) e meia-largura aceita. Para preto, a matiz é ignorada. */
   hue: number;
@@ -28,6 +30,8 @@ export interface Blob {
   angle: number;
   /** Fração dos pixels da caixa que bateram com a cor (0..1). */
   fill: number;
+  /** Área da mancha / área da elipse equivalente (1 = elipse cheia, como a lâmina). */
+  solidity?: number;
   bbox: [number, number, number, number];
 }
 
@@ -124,35 +128,53 @@ export function modelFromStats(st: HSVStats): ColorModel {
 export const DEFAULT_RED: ColorModel = { kind: 'cor', hue: 355, hueTol: 22, satMin: 0.42, satMax: 1, valMin: 0.2, valMax: 1 };
 export const DEFAULT_BLACK: ColorModel = { kind: 'escuro', hue: 0, hueTol: 180, satMin: 0, satMax: 0.45, valMin: 0, valMax: 0.2 };
 
+/** Teste de cor por pixel (RGB 0..255). */
+export type PixelTest = (r: number, g: number, b: number) => boolean;
+
+export function hsvTest(model: ColorModel): PixelTest {
+  return (r, g, b) => {
+    const [hh, s, v] = rgbToHsv(r, g, b);
+    return matches(model, hh, s, v);
+  };
+}
+
+/** Teste pela tabela do detector treinado (ColorLearner). */
+export function lutTest(lut: Uint8Array, accept = ACCEPT): PixelTest {
+  return (r, g, b) => lut[binOf(r, g, b)] >= accept;
+}
+
 /**
- * Procura a maior mancha da cor dentro da ROI (coordenadas normalizadas).
- * Usa uma grade reduzida (passo `step`) para caber no orçamento de ~2 ms.
+ * Procura as manchas da cor dentro da ROI (coordenadas normalizadas) e
+ * devolve as maiores (até `max`), da maior para a menor, com centro, eixos,
+ * ângulo, preenchimento e solidez (quanto parece uma elipse cheia). A
+ * escolha entre elas fica para o rastreador, que confere com a mão.
  */
-export function findBlob(
+export function findBlobs(
   data: Uint8ClampedArray,
   w: number,
   h: number,
-  model: ColorModel,
+  test: PixelTest,
   roi: [number, number, number, number] = [0, 0, 1, 1],
   minArea = 30,
-): Blob | null {
+  max = 3,
+): Blob[] {
   const x0 = Math.max(0, Math.floor(roi[0] * w));
   const y0 = Math.max(0, Math.floor(roi[1] * h));
   const x1 = Math.min(w, Math.ceil(roi[2] * w));
   const y1 = Math.min(h, Math.ceil(roi[3] * h));
   const rw = x1 - x0, rh = y1 - y0;
-  if (rw <= 2 || rh <= 2) return null;
+  if (rw <= 2 || rh <= 2) return [];
   const mask = new Uint8Array(rw * rh);
   for (let y = 0; y < rh; y++) {
     for (let x = 0; x < rw; x++) {
       const i = ((y + y0) * w + (x + x0)) * 4;
-      const [hh, s, v] = rgbToHsv(data[i], data[i + 1], data[i + 2]);
-      if (matches(model, hh, s, v)) mask[y * rw + x] = 1;
+      if (test(data[i], data[i + 1], data[i + 2])) mask[y * rw + x] = 1;
     }
   }
-  // Componentes conectados (4-vizinhos) com pilha; guarda a maior.
+  // Componentes conectados (4-vizinhos) com pilha.
   const label = new Int32Array(rw * rh);
-  let bestLabel = 0, bestArea = 0, cur = 0;
+  const areas: number[] = [0];
+  let cur = 0;
   const stack: number[] = [];
   for (let p = 0; p < mask.length; p++) {
     if (!mask[p] || label[p]) continue;
@@ -169,55 +191,75 @@ export function findBlob(
       if (qy > 0 && mask[q - rw] && !label[q - rw]) { label[q - rw] = cur; stack.push(q - rw); }
       if (qy < rh - 1 && mask[q + rw] && !label[q + rw]) { label[q + rw] = cur; stack.push(q + rw); }
     }
-    if (area > bestArea) {
-      bestArea = area;
-      bestLabel = cur;
-    }
+    areas.push(area);
   }
-  if (bestArea < minArea) return null;
-  // Momentos da maior mancha.
-  let m00 = 0, m10 = 0, m01 = 0;
-  let bx0 = rw, by0 = rh, bx1 = 0, by1 = 0;
+  const order = areas
+    .map((a, i) => [a, i] as const)
+    .filter(([a, i]) => i > 0 && a >= minArea)
+    .sort((a, b) => b[0] - a[0])
+    .slice(0, max)
+    .map(([, i]) => i);
+  if (!order.length) return [];
+  // Momentos de cada mancha escolhida numa passada só.
+  const k = order.length;
+  const slot = new Map(order.map((l, i) => [l, i]));
+  const m00 = new Float64Array(k), m10 = new Float64Array(k), m01 = new Float64Array(k);
+  const s20 = new Float64Array(k), s02 = new Float64Array(k), s11 = new Float64Array(k);
+  const bx0 = new Int32Array(k).fill(rw), by0 = new Int32Array(k).fill(rh), bx1 = new Int32Array(k), by1 = new Int32Array(k);
   for (let y = 0; y < rh; y++) for (let x = 0; x < rw; x++) {
-    if (label[y * rw + x] !== bestLabel) continue;
-    m00++;
-    m10 += x;
-    m01 += y;
-    if (x < bx0) bx0 = x;
-    if (y < by0) by0 = y;
-    if (x > bx1) bx1 = x;
-    if (y > by1) by1 = y;
+    const l = label[y * rw + x];
+    if (!l) continue;
+    const j = slot.get(l);
+    if (j === undefined) continue;
+    m00[j]++;
+    m10[j] += x;
+    m01[j] += y;
+    s20[j] += x * x;
+    s02[j] += y * y;
+    s11[j] += x * y;
+    if (x < bx0[j]) bx0[j] = x;
+    if (y < by0[j]) by0[j] = y;
+    if (x > bx1[j]) bx1[j] = x;
+    if (y > by1[j]) by1[j] = y;
   }
-  const cx = m10 / m00, cy = m01 / m00;
-  let mu20 = 0, mu02 = 0, mu11 = 0;
-  for (let y = by0; y <= by1; y++) for (let x = bx0; x <= bx1; x++) {
-    if (label[y * rw + x] !== bestLabel) continue;
-    const dx = x - cx, dy = y - cy;
-    mu20 += dx * dx;
-    mu02 += dy * dy;
-    mu11 += dx * dy;
+  const out: Blob[] = [];
+  for (let j = 0; j < k; j++) {
+    const n = m00[j];
+    const cx = m10[j] / n, cy = m01[j] / n;
+    const mu20 = s20[j] / n - cx * cx, mu02 = s02[j] / n - cy * cy, mu11 = s11[j] / n - cx * cy;
+    const common = Math.sqrt(4 * mu11 * mu11 + (mu20 - mu02) ** 2);
+    const l1 = (mu20 + mu02 + common) / 2;
+    const l2 = Math.max(0, (mu20 + mu02 - common) / 2);
+    // Elipse sólida: variância no eixo = a^2 / 4.
+    const major = 2 * Math.sqrt(Math.max(0, l1));
+    const minor = 2 * Math.sqrt(l2);
+    const angle = 0.5 * Math.atan2(2 * mu11, mu20 - mu02);
+    const boxArea = (bx1[j] - bx0[j] + 1) * (by1[j] - by0[j] + 1);
+    out.push({
+      cx: (cx + x0) / w,
+      cy: (cy + y0) / h,
+      area: n,
+      major,
+      minor,
+      angle,
+      fill: n / boxArea,
+      solidity: Math.min(1, n / Math.max(1, Math.PI * major * Math.max(0.5, minor))),
+      bbox: [(bx0[j] + x0) / w, (by0[j] + y0) / h, (bx1[j] + x0 + 1) / w, (by1[j] + y0 + 1) / h],
+    });
   }
-  mu20 /= m00;
-  mu02 /= m00;
-  mu11 /= m00;
-  const common = Math.sqrt(4 * mu11 * mu11 + (mu20 - mu02) ** 2);
-  const l1 = (mu20 + mu02 + common) / 2;
-  const l2 = Math.max(0, (mu20 + mu02 - common) / 2);
-  // Elipse sólida: variância no eixo = a^2 / 4.
-  const major = 2 * Math.sqrt(l1);
-  const minor = 2 * Math.sqrt(l2);
-  const angle = 0.5 * Math.atan2(2 * mu11, mu20 - mu02);
-  const boxArea = (bx1 - bx0 + 1) * (by1 - by0 + 1);
-  return {
-    cx: (cx + x0) / w,
-    cy: (cy + y0) / h,
-    area: m00,
-    major,
-    minor,
-    angle,
-    fill: m00 / boxArea,
-    bbox: [(bx0 + x0) / w, (by0 + y0) / h, (bx1 + x0 + 1) / w, (by1 + y0 + 1) / h],
-  };
+  return out;
+}
+
+/** Maior mancha que bate com o modelo HSV (compatível com a versão antiga). */
+export function findBlob(
+  data: Uint8ClampedArray,
+  w: number,
+  h: number,
+  model: ColorModel,
+  roi: [number, number, number, number] = [0, 0, 1, 1],
+  minArea = 30,
+): Blob | null {
+  return findBlobs(data, w, h, hsvTest(model), roi, minArea, 1)[0] ?? null;
 }
 
 /** Fração de pixels da imagem toda que bate com o modelo (falsos positivos do fundo). */

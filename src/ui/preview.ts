@@ -64,13 +64,38 @@ export function drawPreview(
       ctx.fill();
     }
   }
-  const blob = s?.paddle?.blob;
-  if (blob && s?.paddle?.present) {
-    ctx.strokeStyle = s.paddle.visibleFace === 'red' ? '#ff5c6c' : '#ffffff';
+  const ps = s?.paddle;
+  const blob = ps?.blob;
+  if (blob && ps?.present) {
+    ctx.strokeStyle = ps.visibleFace === 'red' ? '#ff5c6c' : '#ffffff';
     ctx.lineWidth = 3;
     ctx.beginPath();
     ctx.ellipse(X(blob.cx), Y(blob.cy), (blob.major / 320) * W, Math.max(2, (blob.minor / 320) * W), -blob.angle, 0, Math.PI * 2);
     ctx.stroke();
+  }
+  // Centro da lâmina usado pelo jogo e de onde ele veio (mão, punho, braço, cor).
+  if (ps?.present && ps.img && ps.source !== 'perdida') {
+    const x = X(ps.img.x), y = Y(ps.img.y);
+    ctx.strokeStyle = ps.confidence >= 0.35 ? '#5fd0ff' : '#ff9aa4';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(x - 9, y);
+    ctx.lineTo(x + 9, y);
+    ctx.moveTo(x, y - 9);
+    ctx.lineTo(x, y + 9);
+    ctx.stroke();
+    if (W >= 640) {
+      // Só na prévia grande (calibração); na miniatura da partida fica só a cruz.
+      const label = `raquete: ${ps.source} ${Math.round(ps.confidence * 100)}%`;
+      const color = ctx.strokeStyle;
+      ctx.font = '600 15px system-ui, sans-serif';
+      const tw = ctx.measureText(label).width;
+      const lx = Math.min(x + 12, W - tw - 10);
+      ctx.fillStyle = 'rgba(2, 5, 12, 0.72)';
+      ctx.fillRect(lx - 5, y - 27, tw + 10, 22);
+      ctx.fillStyle = color;
+      ctx.fillText(label, lx, y - 10);
+    }
   }
   ctx.restore();
 }

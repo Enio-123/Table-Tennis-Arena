@@ -1,4 +1,4 @@
 Arquivos do MediaPipe Tasks Vision (Google), servidos pelo próprio site para a visão funcionar sem depender de CDN:
 - wasm/vision_wasm_module_internal.js e .wasm: pacote npm @mediapipe/tasks-vision 1.4.0
-- pose_landmarker_lite.task e hand_landmarker.task: modelos oficiais do MediaPipe
+- pose_landmarker_full.task (padrão, mais preciso), pose_landmarker_lite.task (para computadores lentos) e hand_landmarker.task: modelos oficiais do MediaPipe
 Licença: Apache License 2.0 (https://github.com/google-ai-edge/mediapipe/blob/master/LICENSE)

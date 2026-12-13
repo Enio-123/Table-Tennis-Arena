@@ -1,4 +1,5 @@
 import { DEFAULT_BLACK, DEFAULT_RED, type ColorModel } from './ColorSegmenter';
+import type { Grip } from './GripModel';
 import { defaultStore, type KeyValueStore } from '../app/Settings';
 
 /** Resultado da calibração: tudo o que liga a imagem da câmera ao espaço do jogo. */
@@ -28,7 +29,7 @@ export interface CalibrationProfile {
   palmSign: 1 | -1;
   red: ColorModel;
   black: ColorModel;
-  /** Eixo maior da lâmina na imagem (px da análise 320x180) na distância d0. */
+  /** Semieixo maior da lâmina na imagem (px da análise 320x180) na distância d0. */
   bladeMajor0: number;
   /** Multiplicador sugerido de alcance (área de jogo). */
   reach: number;
@@ -36,6 +37,15 @@ export interface CalibrationProfile {
   yOffset: number;
   /** Passos aprovados, com aviso ou reprovados. */
   steps: Record<string, 'ok' | 'aviso' | 'falhou' | 'pulado'>;
+  /**
+   * Detector de cor treinado com as imagens do jogador (base64 de 2048 bytes
+   * por face; a = borracha colorida, b = preta) e quanto ele acertou na
+   * calibração (tpr = borracha aceita, fpr = fundo confundido).
+   */
+  colorLut?: { a: string; b: string; tprA: number; fprA: number; tprB: number; fprB: number };
+  /** Pegada aprendida: centro da lâmina em relação à mão (modelo da mão e pontos da mão do corpo). */
+  gripHand?: Grip;
+  gripPose?: Grip;
 }
 
 export const DEFAULT_PROFILE: CalibrationProfile = {
@@ -57,11 +67,16 @@ export const DEFAULT_PROFILE: CalibrationProfile = {
   palmSign: 1,
   red: DEFAULT_RED,
   black: DEFAULT_BLACK,
-  bladeMajor0: 26,
+  bladeMajor0: 10.5,
   reach: 1,
   yOffset: 0,
   steps: {},
 };
+
+/** Raio da lâmina (7,9 cm) em px da análise (320 de largura) a `d` metros, com campo de visão `hfov`. */
+export function expectedBladeMajor(d: number, hfov: number): number {
+  return (0.079 / (2 * Math.max(0.3, d) * Math.tan((hfov * Math.PI) / 360))) * 320;
+}
 
 const KEY = 'tta.calibration.v1';
 
@@ -71,7 +86,11 @@ export function loadProfile(store: KeyValueStore = defaultStore()): CalibrationP
     if (!raw) return null;
     const p = JSON.parse(raw) as CalibrationProfile;
     if (p.version !== 1) return null;
-    return { ...DEFAULT_PROFILE, ...p };
+    const out = { ...DEFAULT_PROFILE, ...p };
+    // Sem o passo do tamanho, o tamanho da lâmina vem da distância medida (a versão 1.0 usava um valor fixo errado).
+    const t = out.steps?.tamanho;
+    if (t !== 'ok' && t !== 'aviso') out.bladeMajor0 = expectedBladeMajor(out.d0, out.hfov);
+    return out;
   } catch {
     return null;
   }
