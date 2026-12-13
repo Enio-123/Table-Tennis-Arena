@@ -52,8 +52,18 @@ const HALF_L = TABLE.length / 2;
 const NET_HALF_SPAN = HALF_W + NET.overhang;
 const NET_TOP = TABLE.height + NET.height;
 
-export const MIN_CONTACT_CONFIDENCE = 0.35;
-export const MAX_SAMPLE_AGE = 0.12;
+/**
+ * Confiança mínima do rastreamento para o toque valer. Na 1.1 era 0,35: com a
+ * mão borrada no golpe (só punho ou braço) o toque era barrado mesmo com a
+ * raquete passando pela bola na tela. A raquete agora fica translúcida quando
+ * não pode bater, para isso nunca ficar escondido.
+ */
+export const MIN_CONTACT_CONFIDENCE = 0.2;
+/**
+ * Idade máxima da imagem usada no toque (s). Na 1.1 era 0,12 s, e o atraso da
+ * análise num PC comum passa disso às vezes: o toque falhava "do nada".
+ */
+export const MAX_SAMPLE_AGE = 0.25;
 const PADDLE_COOLDOWN = 0.08;
 
 const _a = new THREE.Vector3();

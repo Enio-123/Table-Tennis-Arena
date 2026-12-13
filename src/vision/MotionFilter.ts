@@ -1,12 +1,15 @@
 /**
  * Filtro de Kalman de aceleração constante, um por eixo. Acompanha golpes que
  * aceleram de 0 a vários m/s em 0,2 s (o One Euro atrasava ~20 cm nesse caso)
- * e estima velocidade e aceleração para prever onde a raquete está "agora",
- * compensando o atraso da câmera e da análise.
+ * e estima a velocidade para prever onde a raquete está "agora", compensando
+ * o atraso da câmera e da análise.
  *
  * Estado: posição, velocidade e aceleração. O ruído do processo é um "tranco"
- * (jerk) branco; quando a medida foge muito da previsão (início de golpe), o
- * filtro aumenta o tranco por alguns quadros para alcançar a raquete.
+ * (jerk) branco. Duas proteções para o ruído de uma webcam de verdade:
+ * - começo de golpe só conta quando a medida foge da previsão PARA O MESMO
+ *   LADO em dois quadros seguidos (tremido vai e volta; golpe não). Aí o
+ *   filtro aumenta o tranco por alguns quadros para alcançar a raquete;
+ * - um ponto que pula num quadro só (borrão, mão trocada) pesa menos.
  */
 export class MotionAxis {
   p = 0;
@@ -16,6 +19,9 @@ export class MotionAxis {
   private P = [1, 0, 0, 0, 1, 0, 0, 0, 1];
   private t = -1;
   private boost = 0;
+  private lastBig = 0;
+  /** Medidas ignoradas por serem pulos isolados (diagnóstico). */
+  skipped = 0;
   ready = false;
 
   constructor(
@@ -27,6 +33,8 @@ export class MotionAxis {
     public boostAt = 9,
     /** Quanto o tranco aumenta nesse caso. */
     public boostGain = 30,
+    /** Medida acima disso (em desvios²) num quadro isolado pesa menos. */
+    public outlierAt = 16,
   ) {}
 
   reset(): void {
@@ -34,6 +42,7 @@ export class MotionAxis {
     this.t = -1;
     this.p = this.v = this.a = 0;
     this.boost = 0;
+    this.lastBig = 0;
   }
 
   private predict(dt: number, q: number): void {
@@ -70,13 +79,24 @@ export class MotionAxis {
     this.t = t;
     const q = this.jerk * (1 + this.boostGain * this.boost);
     this.predict(dt, q);
-    const r = sigma * sigma;
+    let r = sigma * sigma;
     const [p00, p01, p02] = this.P;
-    const s = p00 + r;
     const innov = z - this.p;
-    // Medida muito fora do previsto: começou ou mudou um golpe. Solta o filtro por uns quadros.
-    const nis = (innov * innov) / s;
-    this.boost = nis > this.boostAt ? 1 : this.boost * 0.5;
+    const nis = (innov * innov) / (p00 + r);
+    const side = nis > this.boostAt ? Math.sign(innov) : 0;
+    // Começo de golpe: fora do previsto, para o mesmo lado, dois quadros seguidos.
+    const confirmed = side !== 0 && side === this.lastBig;
+    const wasBoosting = this.boost >= 0.5;
+    this.boost = confirmed ? 1 : this.boost * 0.5;
+    this.lastBig = side;
+    // Pulo isolado (borrão, ponto trocado): espera o próximo quadro confirmar.
+    if (side !== 0 && !confirmed && !wasBoosting) {
+      this.skipped++;
+      return this.p;
+    }
+    // Ainda muito fora mesmo durante um golpe: pesa menos (Huber).
+    if (nis > this.outlierAt) r *= nis / this.outlierAt;
+    const s = p00 + r;
     const k0 = p00 / s, k1 = p01 / s, k2 = p02 / s;
     this.p += k0 * innov;
     this.v += k1 * innov;
@@ -108,10 +128,10 @@ export class MotionFilter3 {
   readonly x: MotionAxis;
   readonly y: MotionAxis;
   readonly z: MotionAxis;
-  constructor(sigmaXY: number, sigmaZ: number, jerk: number) {
+  constructor(sigmaXY: number, sigmaZ: number, jerk: number, jerkZ = jerk) {
     this.x = new MotionAxis(sigmaXY, jerk);
     this.y = new MotionAxis(sigmaXY, jerk);
-    this.z = new MotionAxis(sigmaZ, jerk);
+    this.z = new MotionAxis(sigmaZ, jerkZ);
   }
   update(x: number, y: number, z: number, t: number, sxy?: number, sz?: number): [number, number, number] {
     return [this.x.update(x, t, sxy), this.y.update(y, t, sxy), this.z.update(z, t, sz)];

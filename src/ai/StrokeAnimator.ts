@@ -8,6 +8,8 @@ export interface PaddlePose {
   center: THREE.Vector3;
   normal: THREE.Vector3;
   up: THREE.Vector3;
+  /** Raquete que não pode bater agora (desenhada translúcida). */
+  ghost?: boolean;
 }
 
 export type StrokeSide = 'forehand' | 'backhand';

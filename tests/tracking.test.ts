@@ -3,7 +3,7 @@ import * as THREE from 'three';
 import { HumanTrackingEngine } from '../src/vision/HumanTrackingEngine';
 import { PaddleTrackingEngine } from '../src/vision/PaddleTrackingEngine';
 import { DEFAULT_GRIP, GripLearner, handFrame, imgPoint, predictImage, solveGrip } from '../src/vision/GripModel';
-import { makeBlob, mulberry32, project, gameToCam, synthFrame, synthProfile, type SynthPaddle } from './helpers/synth';
+import { makeBlob, mulberry32, project, gameToCam, synthFrame, synthProfile, WebcamState, WEBCAM, type SynthPaddle } from './helpers/synth';
 
 const FACING: SynthPaddle = { center: new THREE.Vector3(0.32, 1.02, 1.6), normal: new THREE.Vector3(0, 0, -1) };
 
@@ -143,11 +143,11 @@ describe('Raquete por várias pistas (sem depender da cor)', () => {
     expect(rms[2]).toBeLessThan(0.04);
   });
 
-  it('golpe rápido: a raquete prevista acompanha a aceleração (antes ficava ~20 cm para trás)', () => {
+  it('golpe rápido: a raquete medida acompanha o golpe e não prevê o futuro (só fica o atraso da câmera)', () => {
     const prof = synthProfile();
     const human = new HumanTrackingEngine();
     const paddle = new PaddleTrackingEngine();
-    const C = new THREE.Vector3(0.3, 0.95, 1.5), V = new THREE.Vector3(0, 2.5, -4), T = 0.2, tc = 2;
+    const C = new THREE.Vector3(0.3, 0.95, 1.6), V = new THREE.Vector3(0, 2.5, -4), T = 0.2, tc = 2;
     const start = C.clone().addScaledVector(V, -T / 2);
     const truth = (t: number) => (t < tc - T ? start.clone() : t < tc ? start.clone().addScaledVector(V, (0.5 * (t - tc + T) ** 2) / T) : C.clone().addScaledVector(V, t - tc));
     const rng = mulberry32(2);
@@ -155,15 +155,70 @@ describe('Raquete por várias pistas (sem depender da cor)', () => {
     for (let k = 0; k < 66; k++) {
       const t = k / 30;
       const r = synthFrame({ center: truth(t), normal: new THREE.Vector3(0, 0, -1) }, { t, noise: 0.0015, rng });
-      paddle.update(r, human.update(r, prof), prof);
-      const now = t + 0.05;
-      if (Math.abs(now - tc) < 0.02) {
-        const p = paddle.poseAt(now)!.center, q = truth(now);
-        worst = Math.max(worst, Math.hypot(p.x - q.x, p.y - q.y));
-      }
+      const st = paddle.update(r, human.update(r, prof), prof)!;
+      // A pose usada no jogo é a medida (filtrada), sem extrapolar para "agora".
+      expect(paddle.poseAt(t + 0.1)!.center.distanceTo(st.center)).toBe(0);
+      if (Math.abs(t - tc) < 0.02) worst = Math.max(worst, Math.hypot(st.center.x - truth(t).x, st.center.y - truth(t).y));
     }
-    // De lado/altura no instante do toque, com 50 ms de atraso da análise.
+    // De lado/altura no instante do toque, em relação à imagem daquele instante.
     expect(worst).toBeLessThan(0.06);
+  });
+
+  it('ruído de webcam de verdade: parada, a raquete não pula (na 1.1 pulava até metros)', () => {
+    for (const blob of [true, false]) {
+      const prof = synthProfile();
+      const human = new HumanTrackingEngine();
+      const paddle = new PaddleTrackingEngine();
+      const wc = new WebcamState(mulberry32(7), WEBCAM);
+      const e = [0, 0, 0];
+      let n = 0, jump = 0;
+      let prev: THREE.Vector3 | null = null;
+      for (let i = 0; i < 180; i++) {
+        const r = synthFrame(FACING, { t: i / 30, blob, webcam: wc });
+        const st = paddle.update(r, human.update(r, prof), prof);
+        if (i < 15 || !st?.present) continue;
+        const p = paddle.poseAt(st.t + 0.1)!.center;
+        e[0] += (p.x - FACING.center.x) ** 2;
+        e[1] += (p.y - FACING.center.y) ** 2;
+        e[2] += (p.z - FACING.center.z) ** 2;
+        if (prev) jump = Math.max(jump, p.distanceTo(prev));
+        prev = p;
+        n++;
+      }
+      const rms = e.map((v) => Math.sqrt(v / n));
+      expect(rms[0]).toBeLessThan(0.03);
+      expect(rms[1]).toBeLessThan(0.03);
+      expect(rms[2]).toBeLessThan(0.12);
+      expect(jump).toBeLessThan(0.15);
+    }
+  });
+
+  it('a cor da borracha não mexe mais na profundidade (dedos cobrindo mudam o tamanho da mancha)', () => {
+    const prof = synthProfile();
+    const z = (scale: number) => {
+      const r = synthFrame(FACING, { t: 0, blob: true });
+      const b = r.cands!.a[0];
+      r.cands!.a[0] = { ...b, major: b.major * scale, minor: b.minor * scale };
+      const human = new HumanTrackingEngine();
+      return new PaddleTrackingEngine().update(r, human.update(r, prof), prof)!.center.z;
+    };
+    expect(Math.abs(z(0.55) - z(1))).toBeLessThan(0.001);
+  });
+});
+
+describe('Corpo e punho (giro)', () => {
+  it('girar o tronco não muda a distância do corpo (a raquete não vai mais para frente e para trás a cada golpe)', () => {
+    const prof = synthProfile();
+    const h = new HumanTrackingEngine();
+    let worst = 0;
+    for (let k = 0; k < 120; k++) {
+      const t = k / 30;
+      const yaw = k < 30 ? 0 : 0.6 * Math.sin(2 * Math.PI * 0.7 * t);
+      const b = h.update(synthFrame(FACING, { t, body: { yaw } }), prof)!;
+      worst = Math.max(worst, Math.abs(b.distance - 2), Math.abs(b.hips.z - 1.87));
+    }
+    // Pela largura dos ombros (1.1), um giro de 34° parecia 42 cm mais longe.
+    expect(worst).toBeLessThan(0.08);
   });
 });
 

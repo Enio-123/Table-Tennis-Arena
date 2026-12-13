@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { contactImpulse, MAX_SAMPLE_AGE, MIN_CONTACT_CONFIDENCE, type BallState, type PaddleBody } from '../../physics/PhysicsEngine';
 import { BALL_RADIUS, DEFAULT_PARAMS } from '../../physics/params';
+import { TABLE } from '../../core/constants';
 import { assistReturn } from '../Assist';
 import type { Predictor } from '../../ai/Predictor';
 import type { ShotSolver } from '../../ai/ShotSolver';
@@ -37,9 +38,76 @@ export interface TrackingSink {
   analyzer: { onTracking(s: TrackingSample): void; onStroke(s: StrokeSample): void; onPaddleMotion(t: number, speed: number): void };
 }
 
+/**
+ * Onde a raquete começa: no meio da linha de fundo, fora da mesa. Ela fica
+ * aqui (sem depender da câmera) até o jogador segurar a raquete parada; aí o
+ * jogo centraliza: a posição da raquete naquele momento vira este ponto.
+ */
+export const PADDLE_HOME = new THREE.Vector3(0, 0.95, TABLE.length / 2 + 0.28);
+
+/**
+ * Limites da raquete da câmera. Para frente ela vai só até 18 cm antes da
+ * linha branca do fundo (nunca entra na mesa); para trás, para os lados e na
+ * altura ela não sai da área de jogo (fora disso a raquete sairia da tela).
+ */
+export const PADDLE_LIMITS = { xMin: -1.2, xMax: 1.2, yMin: 0.7, yMax: 1.8, zMin: TABLE.length / 2 + 0.18, zMax: 1.95 } as const;
+
+export function clampToLimits(p: THREE.Vector3): THREE.Vector3 {
+  const L = PADDLE_LIMITS;
+  p.x = THREE.MathUtils.clamp(p.x, L.xMin, L.xMax);
+  p.y = THREE.MathUtils.clamp(p.y, L.yMin, L.yMax);
+  p.z = THREE.MathUtils.clamp(p.z, L.zMin, L.zMax);
+  return p;
+}
+
+/** Raquete parada por este tempo (s) para centralizar. */
+const RECENTER_HOLD = 0.5;
+/** "Parada" = abaixo desta velocidade (m/s). */
+const RECENTER_STILL = 0.35;
+
 /** Constante de tempo da correção suave quando chega uma amostra nova (s). */
-const CORRECTION_TAU = 0.02;
+const CORRECTION_TAU = 0.03;
+/** Logo depois de centralizar, a raquete desliza até a posição medida (s). */
+const RECENTER_BLEND_TAU = 0.12;
 const ORIENT_TAU = 0.03;
+
+/**
+ * Quanto vale a inclinação medida da lâmina (0..1). Com uma câmera só, a
+ * inclinação é a medida mais fraca (a mão no cabo esconde os dedos e a
+ * profundidade é estimada): erra 20 a 30 graus, e 15 graus de erro já mandam
+ * quase toda bola para fora, ou deixam a lâmina de lado e a bola passa reto.
+ * A inclinação usada no desenho e no toque junta a medida com o jeito natural
+ * de bater (a face virada para a mesa), cada uma pesando pela sua incerteza.
+ */
+export const ORIENT_TRUST = 0.8;
+/** A face virada para a mesa só troca depois desta inclinação (evita piscar de lado). */
+const FACE_SWITCH = 0.2;
+
+/**
+ * No toque, a face fica no máximo a 45 graus da direção de onde a bola vem.
+ * Lâmina quase de lado para a bola é quase sempre erro de inclinação da
+ * câmera; sem isso a bola raspava na face e seguia reto, atravessando a
+ * raquete na tela.
+ */
+export const EDGE_COS = Math.SQRT1_2;
+
+/** Gira `n` o mínimo para ficar a no máximo acos(cosMax) de `toward` (os dois unitários). */
+export function faceToward(n: THREE.Vector3, toward: THREE.Vector3, cosMax: number): THREE.Vector3 {
+  const c = n.dot(toward);
+  if (c >= cosMax) return n.clone();
+  const perp = n.clone().addScaledVector(toward, -c);
+  if (perp.lengthSq() < 1e-8) perp.set(0, 1, 0).addScaledVector(toward, -toward.y);
+  perp.normalize();
+  return toward.clone().multiplyScalar(cosMax).addScaledVector(perp, Math.sqrt(1 - cosMax * cosMax)).normalize();
+}
+
+/** Normal da face vermelha usada no jogo: medida + face virada para a mesa (ver ORIENT_TRUST). */
+export function trustedNormal(measured: THREE.Vector3, redToTable: boolean, trust = ORIENT_TRUST, out = new THREE.Vector3()): THREE.Vector3 {
+  const z = redToTable ? -1 : 1;
+  out.set(0, 0, z * (1 - trust)).addScaledVector(measured, trust);
+  if (out.lengthSq() < 1e-8) out.set(0, 0, z);
+  return out.normalize();
+}
 const HIT_COOLDOWN = 0.12;
 /** Subida mínima da mão livre para contar como lançamento do saque. */
 const TOSS_RISE = 0.07;
@@ -49,6 +117,16 @@ const TOSS_HAND_SPEED = 0.6;
 /** Tolerância de contato (m) somada ao raio da lâmina: erro de medida + assistência escolhida. */
 export function contactMargin(assist: number, confidence: number): number {
   return 0.02 + THREE.MathUtils.clamp(assist, 0, 1) * 0.06 + (1 - THREE.MathUtils.clamp(confidence, 0, 1)) * 0.03;
+}
+
+/**
+ * Tolerância de profundidade (m): a lâmina vale como se fosse mais grossa.
+ * Uma câmera só mede mal a distância e, na primeira pessoa, quase não dá para
+ * ver se a raquete está um pouco à frente ou atrás da bola; quando a raquete
+ * passa pela bola na tela, o toque precisa valer.
+ */
+export function depthTolerance(confidence: number, serving: boolean): number {
+  return 0.035 + (1 - THREE.MathUtils.clamp(confidence, 0, 1)) * 0.04 + (serving ? 0.02 : 0);
 }
 
 /** Tipo do golpe pelo movimento real da raquete no instante do toque. */
@@ -90,12 +168,25 @@ export function spinKindOf(v: THREE.Vector3, w: THREE.Vector3, kind: StrokeLabel
 export class CameraDriver implements PaddleDriver {
   readonly kind = 'camera' as const;
   assist = 0;
+  /** Peso da inclinação medida (testes podem mudar). */
+  orientTrust = ORIENT_TRUST;
+  /** A face vermelha está virada para a mesa (forehand de quem segura com a vermelha na frente). */
+  private redToTable = true;
   private anchor: { wall: number; game: number } | null = null;
-  private center = new THREE.Vector3(0.3, 0.95, 1.55);
+  /** A raquete começa no meio da linha, fora da mesa, antes de qualquer imagem da câmera. */
+  private center = PADDLE_HOME.clone();
   private normal = new THREE.Vector3(0, 0, -1);
   private up = new THREE.Vector3(0, 1, 0);
   private vel = new THREE.Vector3();
-  private haveCenter = false;
+  /** Deslocamento da centralização (somado à posição medida da raquete e do corpo). */
+  private offset = new THREE.Vector3();
+  /** Centralizando: juntando a posição da raquete parada (null = já centralizou). */
+  private recentering: { since: number; sum: THREE.Vector3; n: number } | null = { since: -1, sum: new THREE.Vector3(), n: 0 };
+  private blendUntil = -1;
+  /** Sem centralização: a primeira pose medida vale direto (sem deslizar desde o meio da linha). */
+  private snapNext = false;
+  /** A raquete pode bater na bola agora (rastreamento presente, recente e com confiança). */
+  private canHit = false;
   private lastHitTime = -10;
   private pointStart = 0;
   private tossWanted: THREE.Vector3 | null = null;
@@ -109,15 +200,25 @@ export class CameraDriver implements PaddleDriver {
   /** Erro ao abrir a câmera (mostrado no HUD). */
   failure: string | null = null;
   /** Último toque detectado (diagnóstico e testes). */
-  lastContact: { time: number; margin: number; offCenter: number; tolerant: boolean; assist: number } | null = null;
+  lastContact: { time: number; margin: number; offCenter: number; tolerant: boolean; assist: number; edge: boolean } | null = null;
 
   constructor(
     private readonly src: TrackingSource,
     private readonly predictor: Predictor,
     private readonly solver: ShotSolver,
-    private readonly opts: { handedness: 'destro' | 'canhoto'; preview: boolean; clock?: () => number },
+    private readonly opts: {
+      handedness: 'destro' | 'canhoto';
+      preview: boolean;
+      clock?: () => number;
+      /** Centraliza no começo (padrão). Desligado = coordenadas medidas, sem deslocamento (testes). */
+      autoCenter?: boolean;
+    },
   ) {
     src.listeners.add(this.onTrack);
+    if (opts.autoCenter === false) {
+      this.recentering = null;
+      this.snapNext = true;
+    }
   }
 
   private get fh(): number {
@@ -144,37 +245,81 @@ export class CameraDriver implements PaddleDriver {
   step(body: PaddleBody, ctx: DriverContext, dt: number): ScriptedHit | null {
     const ps = this.src.paddle.state;
     const wall1 = this.wallFor(ctx.time + dt);
-    const pose = ps && ps.present ? this.src.paddle.poseAt(wall1) : null;
-    if (pose && ps) {
-      if (!this.haveCenter) {
-        this.center.copy(pose.center);
-        this.normal.copy(pose.normal);
-        this.haveCenter = true;
-      }
-    }
+    const pose = ps && ps.present && !this.recentering ? this.src.paddle.poseAt(wall1) : null;
     body.center0.copy(this.center);
     body.normal0.copy(this.normal);
     if (pose && ps) {
-      const k = 1 - Math.exp(-dt / CORRECTION_TAU);
+      const target = clampToLimits(pose.center.clone().add(this.offset));
+      if (pose.normal.z < -FACE_SWITCH) this.redToTable = true;
+      else if (pose.normal.z > FACE_SWITCH) this.redToTable = false;
+      const nTarget = trustedNormal(pose.normal, this.redToTable, this.orientTrust);
+      if (this.snapNext) {
+        this.center.copy(target);
+        this.normal.copy(nTarget);
+        body.center0.copy(this.center);
+        body.normal0.copy(this.normal);
+        this.snapNext = false;
+      }
+      const tau = wall1 < this.blendUntil ? RECENTER_BLEND_TAU : CORRECTION_TAU;
+      const k = 1 - Math.exp(-dt / tau);
       const kn = 1 - Math.exp(-dt / ORIENT_TAU);
-      const vel = this.src.paddle.velocityAt?.(wall1) ?? ps.velocity;
-      this.center.addScaledVector(vel, dt).lerp(pose.center, k);
-      this.normal.lerp(pose.normal, kn).normalize();
+      this.center.lerp(target, k);
+      this.normal.lerp(nTarget, kn).normalize();
       this.up.copy(pose.up);
-      this.vel.copy(vel);
+      this.vel.copy(this.src.paddle.velocityAt?.(wall1) ?? ps.velocity);
       body.confidence = ps.confidence;
       body.sampleAge = Math.max(0, wall1 - ps.t);
     } else {
+      // Sem rastreamento (ou centralizando): a raquete fica onde está, ou volta ao
+      // meio da linha enquanto centraliza, e não bate na bola.
+      if (this.recentering) this.center.lerp(PADDLE_HOME, 1 - Math.exp(-dt / RECENTER_BLEND_TAU));
       body.confidence = 0;
       body.sampleAge = ps ? Math.max(0, wall1 - ps.t) : 1;
       this.vel.multiplyScalar(0.9);
     }
+    this.canHit = body.confidence >= MIN_CONTACT_CONFIDENCE && body.sampleAge <= MAX_SAMPLE_AGE;
     body.center1.copy(this.center);
     body.normal1.copy(this.normal);
     body.up.copy(this.up);
     body.velocity.copy(this.vel);
     if (!ctx.ballInPlay || !(ctx.receiving || ctx.serving)) return null;
     return this.fusedContact(body, ctx, dt);
+  }
+
+  // ------------------------------------------------------------------ centralizar
+
+  /** Começa a centralizar de novo (tecla C ou botão da pausa). */
+  recenter(): void {
+    this.recentering = { since: -1, sum: new THREE.Vector3(), n: 0 };
+  }
+
+  /** Já centralizou (a partida pode começar). */
+  isReady(): boolean {
+    return !this.recentering;
+  }
+
+  /** Junta a posição medida enquanto a raquete fica parada e centraliza. */
+  private collectRecenter(ps: PaddleState | null, now: number): void {
+    const r = this.recentering;
+    if (!r) return;
+    const still = !!ps?.present && ps.confidence >= MIN_CONTACT_CONFIDENCE && ps.velocity.length() < RECENTER_STILL;
+    if (!still || !ps) {
+      r.since = -1;
+      r.sum.set(0, 0, 0);
+      r.n = 0;
+      return;
+    }
+    if (r.since < 0) r.since = now;
+    r.sum.add(ps.center);
+    r.n++;
+    if (now - r.since >= RECENTER_HOLD && r.n >= 3) {
+      const mean = r.sum.divideScalar(r.n);
+      // Lado e profundidade: a posição de agora vira o meio da linha, fora da
+      // mesa. A altura continua a medida (a calibração mediu a altura da mesa).
+      this.offset.set(PADDLE_HOME.x - mean.x, 0, PADDLE_HOME.z - mean.z);
+      this.recentering = null;
+      this.blendUntil = this.clock() + 0.4;
+    }
   }
 
   /** Toque visão + física com tolerância (ver comentário da classe). */
@@ -190,8 +335,13 @@ export class CameraDriver implements PaddleDriver {
     const d1 = p1.clone().sub(body.center1).dot(body.normal1);
     const side = Math.sign(d0) || 1;
     const s0 = d0 * side, s1 = d1 * side;
-    if (!(s0 >= r && s1 < r)) return null;
-    const t = s0 - s1 > 1e-9 ? THREE.MathUtils.clamp((s0 - r) / (s0 - s1), 0, 1) : 1;
+    // A lâmina vale como se fosse mais grossa (tolerância de profundidade): a
+    // bola conta quando entra nessa "casca" neste passo, vindo da frente.
+    const shell = r + depthTolerance(body.confidence, ctx.serving);
+    const crossed = s0 >= r && s1 < r;
+    const entered = s1 < shell && s0 >= s1 && s0 > -r;
+    if (!crossed && !entered) return null;
+    const t = crossed && s0 - s1 > 1e-9 ? THREE.MathUtils.clamp((s0 - r) / (s0 - s1), 0, 1) : 1;
     const center = body.center0.clone().lerp(body.center1, t);
     const normal = body.normal0.clone().lerp(body.normal1, t).normalize();
     const ballAt = p0.clone().lerp(p1, t);
@@ -203,8 +353,20 @@ export class CameraDriver implements PaddleDriver {
     const ex = rx / (body.halfWidth + r * 0.6 + margin);
     const ey = ry / (body.halfHeight + r * 0.6 + margin);
     if (ex * ex + ey * ey > 1) return null;
-    const n = normal.clone().multiplyScalar(side);
+    let n = normal.clone().multiplyScalar(side);
     const relVel = b.v.clone().sub(body.velocity);
+    const relSp = relVel.length();
+    let edge = false;
+    if (relSp > 1e-3) {
+      // De onde a bola vem, vista da raquete.
+      const toward = relVel.clone().multiplyScalar(-1 / relSp);
+      const c = toward.dot(n);
+      if (c < -0.3) return null;
+      if (c < EDGE_COS) {
+        n = faceToward(n, toward, EDGE_COS);
+        edge = true;
+      }
+    }
     if (relVel.dot(n) >= 0) return null;
     const out: BallState = { p: ballAt.clone(), v: b.v.clone(), w: b.w.clone() };
     const approach = contactImpulse(out, n, body.velocity, DEFAULT_PARAMS.paddleRestitution, DEFAULT_PARAMS.paddleFriction);
@@ -220,7 +382,7 @@ export class CameraDriver implements PaddleDriver {
     }
     this.lastHitTime = ctx.time;
     const kind = classifyContact(body.velocity, ballAt.y, ctx.serving);
-    this.lastContact = { time: ctx.time, margin, offCenter, tolerant: offCenter > 1, assist: assisted };
+    this.lastContact = { time: ctx.time, margin, offCenter, tolerant: offCenter > 1 || edge, assist: assisted, edge };
     return {
       velocity: out.v,
       spin: out.w,
@@ -262,18 +424,24 @@ export class CameraDriver implements PaddleDriver {
     if (y - low >= TOSS_RISE && body.freeWristVel.y > TOSS_HAND_SPEED) {
       const fv = body.freeWristVel;
       const vy = THREE.MathUtils.clamp(fv.y * 1.4, 2.0, 3.4);
-      this.tossWanted = new THREE.Vector3(THREE.MathUtils.clamp(fv.x * 0.15, -0.25, 0.25), vy, THREE.MathUtils.clamp(fv.z * 0.15, -0.25, 0.25));
+      // Para frente (rumo à mesa) a bola não vai: a raquete não passa do limite antes da linha.
+      this.tossWanted = new THREE.Vector3(THREE.MathUtils.clamp(fv.x * 0.15, -0.25, 0.25), vy, THREE.MathUtils.clamp(fv.z * 0.15, 0, 0.2));
       this.freeHist = [];
     }
   }
 
+  /**
+   * Onde a bola fica antes do saque: na mão livre, atrás da linha de fundo e
+   * ao alcance da raquete (que para antes da linha).
+   */
   holdPosition(): THREE.Vector3 {
     const b = this.src.human.state;
-    if (b?.present) {
-      const w = b.freeWrist;
-      return new THREE.Vector3(THREE.MathUtils.clamp(w.x, -0.76, 0.76), THREE.MathUtils.clamp(w.y, 0.8, 1.5), Math.max(1.42, w.z));
+    const zMin = PADDLE_LIMITS.zMin + 0.05;
+    if (b?.present && !this.recentering) {
+      const w = b.freeWrist.clone().add(this.offset);
+      return new THREE.Vector3(THREE.MathUtils.clamp(w.x, -0.76, 0.76), THREE.MathUtils.clamp(w.y, 0.8, 1.5), THREE.MathUtils.clamp(w.z, zMin, PADDLE_LIMITS.zMax - 0.1));
     }
-    return new THREE.Vector3(-0.2 * this.fh, 0.98, 1.58);
+    return new THREE.Vector3(-0.2 * this.fh, 0.98, zMin + 0.03);
   }
 
   onPointStart(_server: Player, time: number): void {
@@ -284,14 +452,18 @@ export class CameraDriver implements PaddleDriver {
 
   // ------------------------------------------------------------------ desenho
 
+  /**
+   * Pose para desenhar. Sempre existe: antes da câmera a raquete aparece no
+   * meio da linha. Fica translúcida ("fantasma") quando não pode bater na bola
+   * (centralizando, sem rastreamento, confiança baixa ou imagem atrasada).
+   */
   renderPose(): PaddlePose | null {
-    if (!this.haveCenter) return null;
-    return { center: this.center.clone(), normal: this.normal.clone(), up: this.up.clone() };
+    return { center: this.center.clone(), normal: this.normal.clone(), up: this.up.clone(), ghost: !this.canHit };
   }
 
   bodyPosition(): { x: number; z: number } | null {
     const b = this.src.human.state;
-    return b?.present ? { x: b.hips.x, z: b.hips.z } : null;
+    return b?.present ? { x: b.hips.x + this.offset.x, z: b.hips.z + this.offset.z } : null;
   }
 
   /** Cabeça do jogador para a câmera em primeira pessoa (x lateral, y agachar). */
@@ -300,13 +472,14 @@ export class CameraDriver implements PaddleDriver {
     if (!b?.present) return null;
     if (this.headBase === null) this.headBase = b.head.y;
     this.headBase += (b.head.y - this.headBase) * 0.002;
-    return { x: b.head.x * 0.9, y: b.head.y - this.headBase };
+    return { x: (b.head.x + this.offset.x) * 0.9, y: b.head.y - this.headBase };
   }
 
   // ------------------------------------------------------------------ rastreamento na tela
 
   private onTrack = (st: TrackState): void => {
     const body = st.body, ps = st.paddle;
+    if (this.recentering) this.collectRecenter(ps, st.result.t / 1000);
     this.pendingSamples.push({
       t: st.result.t / 1000,
       body: !!body?.present,
@@ -341,6 +514,7 @@ export class CameraDriver implements PaddleDriver {
     else if (!s.latest) message = 'Aguardando a primeira imagem analisada...';
     else if (!body?.present) message = 'Você saiu da imagem: fique inteiro na frente da câmera';
     else if (!ps?.present) message = 'Raquete perdida: deixe a mão da raquete visível para a câmera';
+    else if (this.recentering) message = 'Segure a raquete parada na sua frente: ela vai para o meio da mesa';
     else if (ps.confidence < MIN_CONTACT_CONFIDENCE)
       message =
         ps.source === 'braço' || ps.source === 'cor+braço'

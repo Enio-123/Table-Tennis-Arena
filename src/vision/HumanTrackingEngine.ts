@@ -44,6 +44,50 @@ export interface BodyState {
 /** Por quanto tempo o corpo continua "presente" quando o Pose falha num quadro (borrão, braço na frente). */
 const PRESENCE_HOLD = 0.3;
 
+/** Pontos do tronco usados para medir a distância (ombros e quadris). */
+const TORSO = [P.lShoulder, P.rShoulder, P.lHip, P.rHip] as const;
+
+/**
+ * Escala do tronco: metros (3D do MediaPipe) por unidade de largura da imagem,
+ * ajustada nos 4 pontos do tronco. Quando o jogador gira o tronco, a imagem e
+ * o 3D encolhem juntos, então a escala (e a distância que sai dela) não muda.
+ * Só a largura dos ombros na imagem encolhia no giro, e o jogo achava que a
+ * pessoa tinha se afastado: a raquete ia para frente e para trás a cada golpe.
+ */
+export function torsoScale(im: Lm[], w: Lm[], aspect: number): number {
+  let ix = 0, iy = 0, wx = 0, wy = 0;
+  for (const i of TORSO) {
+    ix += im[i].x;
+    iy += im[i].y * aspect;
+    wx += w[i].x;
+    wy += w[i].y;
+  }
+  ix /= 4;
+  iy /= 4;
+  wx /= 4;
+  wy /= 4;
+  let nx = 0, ny = 0, den = 0;
+  for (const i of TORSO) {
+    const ax = im[i].x - ix, ay = im[i].y * aspect - iy;
+    const bx = w[i].x - wx, by = w[i].y - wy;
+    nx += ax * bx;
+    ny += ay * by;
+    den += ax * ax + ay * ay;
+  }
+  return den > 1e-6 ? (Math.abs(nx) + Math.abs(ny)) / den : 0;
+}
+
+/** Tronco de frente para a câmera (giro abaixo de ~17°), pela profundidade dos ombros no 3D. */
+export function facingCamera(w: Lm[]): boolean {
+  const a = w[P.lShoulder], b = w[P.rShoulder];
+  return Math.abs(a.z - b.z) < 0.3 * Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+function median(a: number[]): number {
+  const s = [...a].sort((x, y) => x - y);
+  return s[Math.floor(s.length / 2)];
+}
+
 /** Converte vetor do espaço da câmera do MediaPipe (x direita, y baixo, z longe) para o jogo. */
 export function camToGame(x: number, y: number, z: number, out = new THREE.Vector3()): THREE.Vector3 {
   return out.set(-x, -y, z);
@@ -64,6 +108,13 @@ export class HumanTrackingEngine {
   private hipXF = new OneEuro(1.5, 4.0);
   private hipYF = new OneEuro(1.5, 4.0);
   private shoulderF = new OneEuro(0.8, 4.0);
+  private scaleF = new OneEuro(0.8, 2.0);
+  /**
+   * Conversão da escala do tronco para a distância da calibração, aprendida
+   * nos quadros em que o tronco está de frente (aí a largura dos ombros vale).
+   */
+  private kBuf: number[] = [];
+  private kFor: { d0: number; shoulder0: number } | null = null;
   private headF = new OneEuro3(1.2, 0.4);
   private freeF = new OneEuro3(2.5, 1.2);
   private prevFree: { p: THREE.Vector3; t: number } | null = null;
@@ -92,8 +143,20 @@ export class HumanTrackingEngine {
     const hipX = this.hipXF.filter((im[P.lHip].x + im[P.rHip].x) / 2, t);
     const hipY = this.hipYF.filter((im[P.lHip].y + im[P.rHip].y) / 2, t);
     const inFrame = key.every((i) => im[i].x > 0.02 && im[i].x < 0.98 && im[i].y > 0.02 && im[i].y < 0.98);
-    // Distância pela largura dos ombros na imagem (relativa à calibração).
-    const distance = THREE.MathUtils.clamp(prof.d0 * (prof.shoulder0 / Math.max(0.02, shoulderW)), 0.6, 6);
+    // Distância: largura dos ombros (relativa à calibração) só com o tronco de
+    // frente; no resto do tempo, a escala do tronco, que não muda com o giro.
+    const byShoulder = prof.d0 * (prof.shoulder0 / Math.max(0.02, shoulderW));
+    const scale = torsoScale(im, w, r.height / r.width);
+    const sF = scale > 0 ? this.scaleF.filter(scale, t) : 0;
+    if (!this.kFor || this.kFor.d0 !== prof.d0 || this.kFor.shoulder0 !== prof.shoulder0) {
+      this.kFor = { d0: prof.d0, shoulder0: prof.shoulder0 };
+      this.kBuf = [];
+    }
+    if (sF > 0 && facingCamera(w) && visible >= 0.66) {
+      this.kBuf.push(byShoulder / sF);
+      if (this.kBuf.length > 45) this.kBuf.shift();
+    }
+    const distance = THREE.MathUtils.clamp(this.kBuf.length >= 5 && sF > 0 ? median(this.kBuf) * sF : byShoulder, 0.6, 6);
     const reach = prof.reach * reachSetting;
     const fx = 2 * distance * Math.tan(THREE.MathUtils.degToRad(prof.hfov / 2));
     const bodyX = -(hipX - prof.x0) * fx * reach;
@@ -149,6 +212,9 @@ export class HumanTrackingEngine {
     this.hipXF.reset();
     this.hipYF.reset();
     this.shoulderF.reset();
+    this.scaleF.reset();
+    this.kBuf = [];
+    this.kFor = null;
     this.headF.reset();
     this.freeF.reset();
     this.prevFree = null;

@@ -102,6 +102,8 @@ export class Session {
       this.near = m;
     }
     this.game.drivers.near = this.near;
+    // A raquete da câmera para antes da linha de fundo: a IA não manda bola que morre na mesa.
+    if (far instanceof AIDriver && this.near.kind === 'camera') far.ai.reachLimited = true;
     this.analyzer = new PerformanceAnalyzer('near', cfg.control);
     this.analyzer.attach(this.game.bus);
     if (online && online.room.link) {
@@ -135,6 +137,8 @@ export class Session {
           e.preventDefault();
           d.requestToss();
         }
+      } else if ((e.key === 'c' || e.key === 'C') && !this.paused && this.recenter()) {
+        e.preventDefault();
       }
     };
     this.pointerMove = (e) => {
@@ -221,10 +225,28 @@ export class Session {
     this.hud.setHint(this.near instanceof MouseDriver ? 'Seu saque: clique (ou espaço) para lançar a bola e bata na descida' : 'Seu saque: jogue a bola para cima com a mão livre (ou aperte espaço) e bata na descida');
   }
 
+  /** Partida com câmera esperando o jogador segurar a raquete parada (centralizar). */
+  private waitingReady = false;
+
   start(): void {
     this.rendering.setView('arena');
     this.rendering.ball.clearTrail();
+    const d = this.near as { isReady?: () => boolean };
+    // Online o outro jogador já está jogando: lá a centralização acontece sem esperar.
+    if (!this.online && d.isReady && !d.isReady()) {
+      this.waitingReady = true;
+      this.hud.setHint('Para começar: fique na posição de jogo com a raquete parada na sua frente. A tecla C centraliza de novo quando quiser.');
+      return;
+    }
     this.game.start();
+  }
+
+  /** Centraliza de novo a raquete da câmera (tecla C ou botão da pausa). */
+  recenter(): boolean {
+    const d = this.near as { recenter?: () => void };
+    if (!d.recenter) return false;
+    d.recenter();
+    return true;
   }
 
   /** Passo fixo (240 Hz). */
@@ -282,6 +304,11 @@ export class Session {
       this.near.trackingTick?.(this, dt);
       const off = this.near.headOffset?.();
       if (off) this.rendering.setHeadOffset(off.x, off.y);
+      if (this.waitingReady && (this.near as { isReady?: () => boolean }).isReady?.()) {
+        this.waitingReady = false;
+        this.hud.setHint(null);
+        this.game.start();
+      }
     }
     const farRoot = this.far.bodyPosition?.() ?? { x: 0, z: -2.15 };
     const farPose = this.far.renderPose(t) ?? readyPose(farRoot.x, farRoot.z, 1);

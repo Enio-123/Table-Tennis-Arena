@@ -79,6 +79,73 @@ export interface SynthOpts {
   rng?: () => number;
   /** Sem pose (corpo não detectado neste quadro). */
   noPose?: boolean;
+  /** Corpo deslocado (jogo, m) e girado no eixo vertical (rad); a raquete segue dada no jogo. */
+  body?: { shift?: THREE.Vector3; yaw?: number };
+  /** Ruído parecido com o de uma webcam de verdade (ver WEBCAM). */
+  webcam?: WebcamState;
+}
+
+/**
+ * Ruído de uma webcam real com o MediaPipe (30 quadros/s, 640x360, jogador a
+ * ~2 m): pontos do corpo tremendo na imagem, profundidade 3D do braço muito
+ * pior que a de lado (ruído e deriva lenta), pontos que pulam em quadros com
+ * borrão, mão que some em alguns quadros e mancha de cor que muda de tamanho
+ * (dedos cobrindo, borrão) ou some.
+ */
+export interface WebcamNoise {
+  /** Tronco na imagem (fração da largura). */
+  torso: number;
+  /** Braço e pontos da mão do corpo na imagem. */
+  arm: number;
+  /** Profundidade do braço no 3D do Pose (m): ruído por quadro e deriva lenta. */
+  armZ: number;
+  armZDrift: number;
+  /** Chance, por quadro, de um ponto do braço pular (borrão). */
+  jump: number;
+  /** Mão do Hands: imagem, 3D (m) e chance de não achar a mão no quadro. */
+  hand: number;
+  handWorld: number;
+  handMiss: number;
+  /** Mancha: centro, tamanho (fração), chance de sumir e de sair cortada pelos dedos. */
+  blob: number;
+  blobSize: number;
+  blobMiss: number;
+  blobCut: number;
+}
+
+export const WEBCAM: WebcamNoise = {
+  torso: 0.003,
+  arm: 0.006,
+  armZ: 0.05,
+  armZDrift: 0.06,
+  jump: 0.03,
+  hand: 0.004,
+  handWorld: 0.004,
+  handMiss: 0.2,
+  blob: 0.004,
+  blobSize: 0.2,
+  blobMiss: 0.2,
+  blobCut: 0.25,
+};
+
+/** Estado do ruído entre quadros (deriva lenta da profundidade). */
+export class WebcamState {
+  drift = 0;
+  private lastT = -1;
+  constructor(
+    readonly rng: () => number,
+    readonly noise: WebcamNoise = WEBCAM,
+  ) {}
+  g(): number {
+    return gauss(this.rng);
+  }
+  /** Avança a deriva (processo AR(1), ~0,4 s de memória). */
+  advance(t: number): void {
+    const dt = this.lastT < 0 ? 0 : Math.max(0, t - this.lastT);
+    this.lastT = t;
+    const k = Math.exp(-dt / 0.4);
+    this.drift = this.drift * k + Math.sqrt(Math.max(0, 1 - k * k)) * this.noise.armZDrift * this.g();
+  }
 }
 
 function gauss(rng: () => number): number {
@@ -128,6 +195,10 @@ export function synthFrame(p: SynthPaddle, o: SynthOpts): FrameResult {
   const rng = o.rng ?? Math.random;
   const noise = o.noise ?? 0;
   const jit = (k = 1) => (noise ? gauss(rng) * noise * k : 0);
+  const wc = o.webcam ?? null;
+  const wn = wc?.noise;
+  wc?.advance(o.t);
+  const wg = () => (wc ? wc.g() : 0);
   const geo = handGeometry(p);
   const { c, pts, wrist, palmCam } = geo;
   const img = (q: THREE.Vector3, ref: number, k = 1): Lm => {
@@ -136,34 +207,57 @@ export function synthFrame(p: SynthPaddle, o: SynthOpts): FrameResult {
   };
   // Mão.
   const hands: HandResult[] = [];
-  if (o.hand ?? true) {
+  const handFound = (o.hand ?? true) && !(wn && wc!.rng() < wn.handMiss);
+  if (handFound) {
     const mean = pts.reduce((s, q) => s.add(q), new THREE.Vector3()).divideScalar(pts.length);
+    // Na webcam a mão inteira treme junto (recorte) e cada ponto um pouco.
+    const hx = wn ? wg() * wn.hand : 0, hy = wn ? (wg() * wn.hand) / ASPECT : 0;
     hands.push({
-      image: pts.map((q) => img(q, wrist.z)),
-      world: pts.map((q) => ({ x: q.x - mean.x, y: q.y - mean.y, z: q.z - mean.z })),
+      image: pts.map((q) => {
+        const l = img(q, wrist.z);
+        if (wn) {
+          l.x += hx + wg() * wn.hand * 0.5;
+          l.y += hy + (wg() * wn.hand * 0.5) / ASPECT;
+        }
+        return l;
+      }),
+      world: pts.map((q) => ({
+        x: q.x - mean.x + (wn ? wg() * wn.handWorld : 0),
+        y: q.y - mean.y + (wn ? wg() * wn.handWorld : 0),
+        z: q.z - mean.z + (wn ? wg() * wn.handWorld : 0),
+      })),
       label: 'Left',
       score: o.handScore ?? 0.9,
     });
   }
-  // Corpo.
+  // Corpo (o tronco pode andar e girar; braço e mão da raquete vêm da raquete).
   let pose: PoseResult | null = null;
   if (!o.noPose) {
     const cam: (THREE.Vector3 | null)[] = Array.from({ length: 33 }, () => null);
     const vis = new Array(33).fill(0.2);
-    const H = HIPS_CAM;
+    const shift = o.body?.shift ?? new THREE.Vector3();
+    const H = HIPS_CAM.clone().add(new THREE.Vector3(-shift.x, -shift.y, shift.z));
+    const yaw = o.body?.yaw ?? 0;
+    const cy = Math.cos(yaw), sy = Math.sin(yaw);
+    const arm = new Set([14, 16, 18, 20, 22]);
     const set = (i: number, q: THREE.Vector3, v = 0.95) => {
       cam[i] = q;
       vis[i] = v;
     };
-    const sx = 0.16 * fxAt(2) / 2;
-    set(0, new THREE.Vector3(0, H.y - 0.62, 2));
-    set(11, new THREE.Vector3(sx, H.y - 0.48, 2));
-    set(12, new THREE.Vector3(-sx, H.y - 0.48, 2));
-    set(13, new THREE.Vector3(sx + 0.06, H.y - 0.25, 2.02));
-    set(15, new THREE.Vector3(sx + 0.08, H.y - 0.05, 1.98));
-    set(17, new THREE.Vector3(sx + 0.09, H.y + 0.02, 1.98), 0.8);
-    set(19, new THREE.Vector3(sx + 0.07, H.y + 0.03, 1.98), 0.8);
-    set(21, new THREE.Vector3(sx + 0.06, H.y + 0.01, 1.97), 0.8);
+    /** Ponto do tronco: relativo ao quadril, girado e levado para onde o corpo está. */
+    const body = (x: number, y: number, z: number) => {
+      const rx = x * cy - z * sy, rz = x * sy + z * cy;
+      return new THREE.Vector3(H.x + rx, H.y + y, H.z + rz);
+    };
+    const sx = (0.16 * fxAt(2)) / 2;
+    set(0, body(0, -0.62, 0));
+    set(11, body(sx, -0.48, 0));
+    set(12, body(-sx, -0.48, 0));
+    set(13, body(sx + 0.06, -0.25, 0.02));
+    set(15, body(sx + 0.08, -0.05, -0.02));
+    set(17, body(sx + 0.09, 0.02, -0.02), 0.8);
+    set(19, body(sx + 0.07, 0.03, -0.02), 0.8);
+    set(21, body(sx + 0.06, 0.01, -0.03), 0.8);
     const wv = o.wristVis ?? 0.95;
     set(16, wrist.clone(), wv);
     set(14, wrist.clone().add(new THREE.Vector3(0.05, 0.22, 0.08)), Math.min(0.95, wv + 0.1));
@@ -171,27 +265,51 @@ export function synthFrame(p: SynthPaddle, o: SynthOpts): FrameResult {
     set(18, pts[17].clone(), hv);
     set(20, pts[5].clone(), hv);
     set(22, pts[2].clone(), hv);
-    set(23, new THREE.Vector3(0.1, H.y, 2));
-    set(24, new THREE.Vector3(-0.1, H.y, 2));
-    set(25, new THREE.Vector3(0.11, H.y + 0.45, 2));
-    set(26, new THREE.Vector3(-0.11, H.y + 0.45, 2));
-    set(27, new THREE.Vector3(0.12, H.y + 0.85, 2));
-    set(28, new THREE.Vector3(-0.12, H.y + 0.85, 2));
+    set(23, body(0.1, 0, 0));
+    set(24, body(-0.1, 0, 0));
+    set(25, body(0.11, 0.45, 0));
+    set(26, body(-0.11, 0.45, 0));
+    set(27, body(0.12, 0.85, 0));
+    set(28, body(-0.12, 0.85, 0));
     const image: Lm[] = [], world: Lm[] = [];
+    // Um quadro com borrão: todo o braço da raquete pula junto.
+    const jumpArm = wn && wc!.rng() < wn.jump ? { x: wg() * 0.04, y: wg() * 0.04, z: wg() * 0.15 } : null;
     for (let i = 0; i < 33; i++) {
       const q = cam[i] ?? new THREE.Vector3(0, H.y, 2);
       const l = img(q, H.z, 2);
+      const wl = { x: q.x - H.x, y: q.y - H.y, z: q.z - H.z, v: vis[i] };
+      if (wn) {
+        const isArm = arm.has(i);
+        const s = isArm ? wn.arm : wn.torso;
+        l.x += wg() * s;
+        l.y += (wg() * s) / ASPECT;
+        wl.x += wg() * (isArm ? 0.015 : 0.008);
+        wl.y += wg() * (isArm ? 0.015 : 0.008);
+        wl.z += isArm ? wg() * wn.armZ + wc!.drift : wg() * 0.02;
+        if (isArm && jumpArm) {
+          l.x += jumpArm.x;
+          l.y += jumpArm.y / ASPECT;
+          wl.z += jumpArm.z;
+        }
+      }
       image.push({ ...l, v: vis[i] });
-      world.push({ x: q.x - H.x, y: q.y - H.y, z: q.z - H.z, v: vis[i] });
+      world.push(wl);
     }
     pose = { image, world };
   }
   // Borracha.
   const cands: { a: Blob[]; b: Blob[] } = { a: [], b: [] };
-  if (o.blob) {
+  if (o.blob && !(wn && typeof o.blob !== 'object' && wc!.rng() < wn.blobMiss)) {
     const pr = project(c);
-    const major = (0.079 / fxAt(c.z)) * 320;
-    const b = typeof o.blob === 'object' ? o.blob : makeBlob(pr.x, pr.y, major, major * Math.max(0.05, Math.abs(palmCam.z)));
+    let major = (0.079 / fxAt(c.z)) * 320;
+    let cx = pr.x, cyy = pr.y;
+    if (wn) {
+      major *= Math.exp(wg() * wn.blobSize);
+      if (wc!.rng() < wn.blobCut) major *= 0.6;
+      cx += wg() * wn.blob;
+      cyy += (wg() * wn.blob) / ASPECT;
+    }
+    const b = typeof o.blob === 'object' ? o.blob : makeBlob(cx, cyy, major, major * Math.max(0.05, Math.abs(palmCam.z)));
     // Normal da palma para a câmera (-z) = forehand (vermelha) visível.
     (palmCam.z < 0 ? cands.a : cands.b).push(b);
   }

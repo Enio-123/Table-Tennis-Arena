@@ -44,30 +44,37 @@ export interface PaddleState {
   gripObs?: { hand?: Grip; pose?: Grip };
 }
 
-const MAX_EXTRAPOLATION = 0.1;
-/** Abaixo disso a velocidade/aceleração medida é quase só ruído: não extrapola (raquete parada não treme). */
-const V_SOFT = 0.4;
-const A_SOFT = 20;
-
-function softVec(v: THREE.Vector3, k: number, max: number): THREE.Vector3 {
-  const out = v.clone();
-  const l2 = out.lengthSq();
-  out.multiplyScalar(l2 / (l2 + k * k));
-  if (out.length() > max) out.setLength(max);
-  return out;
-}
+/** Até onde a lâmina pode estar do quadril na profundidade (m): à frente (-) e atrás (+). */
+export const REL_Z_MIN = -0.95;
+export const REL_Z_MAX = 0.35;
 
 /** Pontos da mão no MediaPipe Pose: punho, base do indicador e base do mindinho. */
 export const POSE_HAND: Record<15 | 16, [number, number, number]> = { 15: [15, 19, 17], 16: [16, 20, 18] };
 const ELBOW: Record<15 | 16, number> = { 15: 13, 16: 14 };
 
-/** Incerteza típica de cada pista (m): de lado/altura e profundidade. */
+/** Incerteza típica de cada pista de lado/altura (m), para juntar as pistas e dar a confiança. */
 export const SIGMA = {
-  cor: { xy: 0.02, z: 0.15 },
-  mão: { xy: 0.035, z: 0.1 },
-  punho: { xy: 0.055, z: 0.12 },
-  braço: { xy: 0.09, z: 0.14 },
+  cor: { xy: 0.02 },
+  mão: { xy: 0.035 },
+  punho: { xy: 0.055 },
+  braço: { xy: 0.09 },
 } as const;
+
+/**
+ * Ruído de medida de cada fonte no filtro (m), medido com ruído de webcam:
+ * de lado/altura e profundidade. A profundidade vem do 3D do corpo e da mão
+ * (uma câmera só mede mal a distância); o tamanho da mancha de cor não entra
+ * mais nela (dedos cobrindo e borrão mudam o tamanho a cada quadro).
+ */
+export const MEAS: Record<Exclude<PaddleSource, 'perdida'>, { xy: number; z: number }> = {
+  'cor+mão': { xy: 0.01, z: 0.08 },
+  'cor+punho': { xy: 0.012, z: 0.1 },
+  'cor+braço': { xy: 0.016, z: 0.12 },
+  mão: { xy: 0.016, z: 0.08 },
+  punho: { xy: 0.026, z: 0.1 },
+  braço: { xy: 0.05, z: 0.12 },
+  cor: { xy: 0.014, z: 0.15 },
+};
 
 /** Previsão do centro da lâmina por uma pista do corpo. */
 interface Prediction {
@@ -108,10 +115,18 @@ const clamp = THREE.MathUtils.clamp;
 export class PaddleTrackingEngine {
   state: PaddleState | null = null;
   /** Posição, velocidade e aceleração do centro (Kalman de aceleração constante, acompanha golpes rápidos). */
-  private centerF = new MotionFilter3(0.012, 0.035, 1000);
+  private centerF = new MotionFilter3(0.016, 0.08, 1000, 400);
   private normalF = new OneEuro3(2.0, 0.8);
   private upF = new OneEuro3(2.0, 0.8);
   private lastSeen = -1;
+  /**
+   * Diferença aprendida entre as pistas (imagem e profundidade): quando a mão
+   * some e sobra só o punho ou o braço, a posição continua de onde estava, sem
+   * pular para o lugar um pouco diferente que a pista mais fraca daria.
+   */
+  private bias: Record<Cue, { x: number; y: number; z: number }> = { mão: { x: 0, y: 0, z: 0 }, punho: { x: 0, y: 0, z: 0 }, braço: { x: 0, y: 0, z: 0 } };
+  /** Profundidade da lâmina em relação ao corpo no último quadro (m), para quando só a cor aparece. */
+  private lastRelZ: number | null = null;
 
   update(r: FrameResult, body: BodyState | null, prof: CalibrationProfile): PaddleState | null {
     const t = r.t / 1000;
@@ -197,7 +212,14 @@ export class PaddleTrackingEngine {
         });
       }
     }
-    const pred = preds[0] ?? null;
+    this.learnBias(preds);
+    const pred: Prediction | null = preds[0]
+      ? (() => {
+          const p0 = preds[0];
+          const b = this.bias[p0.cue];
+          return { ...p0, img: { x: p0.img.x + b.x, y: p0.img.y + b.y }, depth: p0.depth + b.z };
+        })()
+      : null;
 
     // 2) Manchas de cor: só a que bate com a posição e o tamanho previstos.
     const cands: Candidate[] = [];
@@ -205,20 +227,19 @@ export class PaddleTrackingEngine {
     for (const b of r.cands?.b ?? (r.blobs.b ? [r.blobs.b] : [])) cands.push({ b, face: 'black' });
     const best = PaddleTrackingEngine.pickBlob(cands, pred, wristImg, aspect);
 
-    // 3) Fusão das pistas pelo peso da incerteza de cada uma.
+    // 3) Fusão das pistas pelo peso da incerteza de cada uma (de lado e altura).
+    //    A profundidade vem do 3D do corpo e da mão; a cor só refina a posição na imagem.
     let img: { x: number; y: number };
     let depth: number;
     let sxy: number;
     let q: number;
     let agreement = 1;
     let source: PaddleSource;
-    const colorDepth = best ? clamp(prof.d0 * (prof.bladeMajor0 / Math.max(3, best.b.major)), 0.4, 6) : 0;
     if (pred && best) {
       const sp = SIGMA[pred.cue], sc = SIGMA.cor;
       const wc = 1 / sc.xy ** 2, wp = 1 / sp.xy ** 2;
-      const wcz = 1 / sc.z ** 2, wpz = 1 / sp.z ** 2;
       img = { x: (best.b.cx * wc + pred.img.x * wp) / (wc + wp), y: (best.b.cy * wc + pred.img.y * wp) / (wc + wp) };
-      depth = (colorDepth * wcz + pred.depth * wpz) / (wcz + wpz);
+      depth = pred.depth;
       sxy = 1 / Math.sqrt(wc + wp);
       const apart = Math.hypot(best.b.cx - pred.img.x, (best.b.cy - pred.img.y) * aspect) * fx(depth);
       agreement = clamp(1 - 4 * Math.max(0, apart - 2.5 * Math.hypot(sc.xy, sp.xy)), 0.5, 1);
@@ -232,11 +253,15 @@ export class PaddleTrackingEngine {
       source = pred.cue;
     } else if (best) {
       img = { x: best.b.cx, y: best.b.cy };
-      depth = colorDepth;
+      depth = db + (this.lastRelZ ?? -0.35);
       sxy = SIGMA.cor.xy;
       q = 0.5;
       source = 'cor';
     } else return this.lose(t);
+    // A lâmina fica ao alcance do braço: nem muito à frente nem atrás do corpo.
+    const relZ = clamp(depth - db, REL_Z_MIN, REL_Z_MAX);
+    depth = db + relZ;
+    this.lastRelZ = relZ;
     const conf = clamp(1 - sxy / 0.12, 0, 0.95) * q * agreement;
     const fxD = fx(depth), fxB = fx(db);
     const px = (img.x - 0.5) * fxD - (body.img.hipX - 0.5) * fxB;
@@ -260,8 +285,9 @@ export class PaddleTrackingEngine {
     }
     const redN = prof.forehand === 'red' ? n : n.clone().negate();
     const upV = pred?.up ?? prev?.up.clone() ?? new THREE.Vector3(0, 1, 0);
-    // Ruído de medida por quadro: pistas melhores pesam mais no filtro.
-    const [cx, cy, cz] = this.centerF.update(center.x, center.y, center.z, t, 0.004 + 0.25 * sxy, 0.035);
+    // Ruído de medida por quadro: fontes melhores pesam mais no filtro.
+    const meas = MEAS[source];
+    const [cx, cy, cz] = this.centerF.update(center.x, center.y, center.z, t, meas.xy, meas.z);
     const [nx, ny, nz] = this.normalF.filter(redN.x, redN.y, redN.z, t);
     const [ux, uy, uz] = this.upF.filter(upV.x, upV.y, upV.z, t);
     const normal = new THREE.Vector3(nx, ny, nz).normalize();
@@ -270,6 +296,7 @@ export class PaddleTrackingEngine {
     const vel = new THREE.Vector3(this.centerF.x.v, this.centerF.y.v, this.centerF.z.v);
     if (vel.length() > 25) vel.setLength(25);
     const accel = new THREE.Vector3(this.centerF.x.a, this.centerF.y.a, this.centerF.z.a);
+    if (accel.length() > 120) accel.setLength(120);
     this.lastSeen = t;
     this.state = {
       present: true,
@@ -348,6 +375,24 @@ export class PaddleTrackingEngine {
     return gh || gp ? out : undefined;
   }
 
+  /**
+   * Aprende a diferença entre as pistas quando aparecem juntas: cada pista
+   * mais fraca é comparada com a melhor do quadro (já corrigida).
+   */
+  private learnBias(preds: Prediction[]): void {
+    const ref = preds[0];
+    if (!ref) return;
+    const rb = this.bias[ref.cue];
+    for (let i = 1; i < preds.length; i++) {
+      const p = preds[i];
+      const b = this.bias[p.cue];
+      const k = 0.15;
+      b.x = clamp(b.x + (ref.img.x + rb.x - p.img.x - b.x) * k, -0.05, 0.05);
+      b.y = clamp(b.y + (ref.img.y + rb.y - p.img.y - b.y) * k, -0.09, 0.09);
+      b.z = clamp(b.z + (ref.depth + rb.z - p.depth - b.z) * k, -0.15, 0.15);
+    }
+  }
+
   private lose(t: number): PaddleState | null {
     if (this.state) {
       this.state = { ...this.state, present: t - this.lastSeen < 0.25 && this.state.present, confidence: 0, source: 'perdida', gripObs: undefined };
@@ -356,26 +401,36 @@ export class PaddleTrackingEngine {
         this.normalF.reset();
         this.upF.reset();
       }
+      if (t - this.lastSeen > 1) this.resetBias();
     }
     return this.state;
   }
 
-  /** Pose prevista para o instante `now` (s): compensa o atraso câmera + processamento. */
+  private resetBias(): void {
+    for (const c of ['mão', 'punho', 'braço'] as const) this.bias[c] = { x: 0, y: 0, z: 0 };
+    this.lastRelZ = null;
+  }
+
+  /**
+   * Pose para o instante `now` (s): a última posição filtrada, sem prever o
+   * futuro. A 1.1 previa o atraso da câmera com velocidade e aceleração, mas
+   * numa webcam de verdade o tremido virava velocidade falsa e a raquete ia
+   * e voltava sem controle. Agora a raquete mostra onde ela foi medida (com o
+   * atraso da câmera, ~0,1 s) e o toque usa exatamente essa raquete.
+   */
   poseAt(now: number): PaddlePose | null {
     const s = this.state;
     if (!s) return null;
-    const dt = s.present ? THREE.MathUtils.clamp(now - s.t, 0, MAX_EXTRAPOLATION) : 0;
-    const v = softVec(s.velocity, V_SOFT, 25);
-    const a = softVec(s.accel ?? new THREE.Vector3(), A_SOFT, 120);
-    return { center: s.center.clone().addScaledVector(v, dt).addScaledVector(a, 0.5 * dt * dt), normal: s.normal.clone(), up: s.up.clone() };
+    void now;
+    return { center: s.center.clone(), normal: s.normal.clone(), up: s.up.clone() };
   }
 
-  /** Velocidade prevista para o instante `now` (m/s). */
+  /** Velocidade medida (filtrada) da raquete (m/s). */
   velocityAt(now: number): THREE.Vector3 | null {
     const s = this.state;
     if (!s) return null;
-    const dt = s.present ? THREE.MathUtils.clamp(now - s.t, 0, MAX_EXTRAPOLATION) : 0;
-    const v = s.velocity.clone().addScaledVector(softVec(s.accel ?? new THREE.Vector3(), A_SOFT, 120), dt);
+    void now;
+    const v = s.velocity.clone();
     if (v.length() > 25) v.setLength(25);
     return v;
   }
@@ -385,5 +440,6 @@ export class PaddleTrackingEngine {
     this.centerF.reset();
     this.normalF.reset();
     this.upF.reset();
+    this.resetBias();
   }
 }

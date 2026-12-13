@@ -138,7 +138,7 @@ describe('Contato com a raquete', () => {
   });
 
   it('não bate com rastreamento de baixa confiança', () => {
-    const { e } = setup({ confidence: 0.2 });
+    const { e } = setup({ confidence: 0.1 });
     const evs = runUntil(e, (x) => x.ball.p.z > 2, 1);
     expect(evs.some((ev) => ev.type === 'paddle')).toBe(false);
   });

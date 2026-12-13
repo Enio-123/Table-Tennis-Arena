@@ -31,7 +31,7 @@ import type { Player } from '../game/Referee';
 import type { Room, StartInfo } from '../net/Room';
 import type { OnlineChoice } from '../ui/roomsScreen';
 
-export const VERSION = 'v1.1';
+export const VERSION = 'v1.2';
 
 /** Pontos de extensão: câmera/calibração e salas online entram aqui. */
 export interface AppModules {
@@ -350,9 +350,11 @@ export class App {
     }
     s.pause(true);
     this.audio.play('back');
+    const recenter = s.cfg.control === 'camera' ? [{ label: 'Centralizar raquete', run: () => (s.recenter(), this.resume()) }] : [];
     const items = s.online
       ? [
           { label: 'CONTINUAR', run: () => this.resume(), main: true },
+          ...recenter,
           {
             label: 'Sair da partida',
             run: () => {
@@ -363,6 +365,7 @@ export class App {
         ]
       : [
       { label: 'CONTINUAR', run: () => this.resume(), main: true },
+      ...recenter,
       ...(s.cfg.control === 'camera' && this.modules ? [{ label: 'Recalibrar câmera', run: () => this.quit(() => this.modules!.showCalibration(this, this.lastConfig ? () => this.startSession(this.lastConfig!) : null)) }] : []),
       { label: 'Recomeçar', run: () => this.quit(() => this.lastConfig && this.startSession(this.lastConfig), false) },
       { label: 'Sair para o menu', run: () => this.quit(() => this.showMenu()) },

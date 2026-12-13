@@ -100,3 +100,38 @@ export function applyPaddlePose(obj: THREE.Object3D, pose: PaddlePose): void {
   paddleMatrixFromPose(pose, _m);
   _m.decompose(obj.position, obj.quaternion, obj.scale);
 }
+
+/**
+ * Raquete "fantasma" (translúcida) quando ela não pode bater na bola:
+ * centralizando, sem rastreamento, confiança baixa ou imagem atrasada. Na
+ * primeira vez os materiais viram cópias só desta raquete (a do adversário
+ * usa o mesmo modelo e não pode ficar translúcida junto).
+ */
+export function setPaddleGhost(obj: THREE.Object3D, ghost: boolean): void {
+  if (!obj.userData.ownMaterials) {
+    obj.traverse((o) => {
+      const mesh = o as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      mesh.material = Array.isArray(mesh.material) ? mesh.material.map((m) => m.clone()) : mesh.material.clone();
+    });
+    obj.userData.ownMaterials = true;
+  }
+  if ((obj.userData.ghost ?? false) === ghost) return;
+  obj.userData.ghost = ghost;
+  obj.traverse((o) => {
+    const mesh = o as THREE.Mesh;
+    if (!mesh.isMesh) return;
+    for (const m of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) {
+      const u = m.userData as { baseOpacity?: number; baseTransparent?: boolean; baseDepthWrite?: boolean };
+      if (u.baseOpacity === undefined) {
+        u.baseOpacity = m.opacity;
+        u.baseTransparent = m.transparent;
+        u.baseDepthWrite = m.depthWrite;
+      }
+      m.transparent = ghost || !!u.baseTransparent;
+      m.opacity = ghost ? 0.35 * u.baseOpacity : u.baseOpacity;
+      m.depthWrite = ghost ? false : !!u.baseDepthWrite;
+      m.needsUpdate = true;
+    }
+  });
+}

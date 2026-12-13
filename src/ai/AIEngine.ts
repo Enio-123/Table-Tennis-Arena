@@ -69,6 +69,15 @@ export interface AIHit {
 
 /** Raio de contato: meia lâmina (7,5 cm) + raio da bola (2 cm). */
 export const AI_HIT_RADIUS = 0.095;
+
+/**
+ * Contra a raquete da câmera (que para antes da linha de fundo), a bola
+ * "curta" cai mais fundo e nenhuma bola cai antes de REACH_MIN_Z: assim toda
+ * bola da IA sai da mesa alta o bastante para a raquete alcançar.
+ */
+export const REACH_SHORT_Z = 0.8;
+export const REACH_SERVE_SHORT_Z = 0.9;
+export const REACH_MIN_Z = 0.65;
 const HIT_WINDOW = 0.045;
 
 /** IA do lado 'far' (z < 0). Coordenadas de mundo do jogo. */
@@ -94,6 +103,8 @@ export class AIEngine {
   readonly solver = new ShotSolver();
   lastShot: { kind: StrokeKind; spinKind: SpinKind; zone: Zone } | null = null;
   handedness: 'destro' | 'canhoto' = 'destro';
+  /** O adversário usa a raquete da câmera, que não entra na mesa (ver REACH_SHORT_Z). */
+  reachLimited = false;
 
   constructor(public difficulty: Difficulty, readonly model: PlayerModel, seed = Date.now()) {
     this.profile = PROFILES[difficulty];
@@ -397,11 +408,12 @@ export class AIEngine {
     return pick(weights, this.rng);
   }
 
-  zoneToPoint(z: Zone, handedness: 'destro' | 'canhoto' = 'destro'): THREE.Vector3 {
+  zoneToPoint(z: Zone, handedness: 'destro' | 'canhoto' = 'destro', serve = false): THREE.Vector3 {
     // Jogador destro no lado near olhando para -Z: o forehand dele fica em +X.
     const fhX = handedness === 'destro' ? 0.5 : -0.5;
     const x = z.startsWith('fh') ? fhX : z.startsWith('bh') ? -fhX : 0;
-    const zz = z.endsWith('curta') ? 0.45 : 1.08;
+    const short = this.reachLimited ? (serve ? REACH_SERVE_SHORT_Z : REACH_SHORT_Z) : 0.45;
+    const zz = z.endsWith('curta') ? short : 1.08;
     return new THREE.Vector3(x, GEOM.TOP, zz);
   }
 
@@ -414,6 +426,7 @@ export class AIEngine {
     // Erros não forçados: às vezes mira na linha ou passa dela.
     if (this.rng() < this.profile.errorRate / this.skill) aim.z += 0.35 + this.rng() * 0.3;
     aim.x = THREE.MathUtils.clamp(aim.x, -0.85, 0.85);
+    if (this.reachLimited) aim.z = Math.max(aim.z, REACH_MIN_Z);
     const speedBase: Record<SpinKind, number> = { topspin: 11, smash: 17, backspin: 6.5, flat: 9, sidespin: 8.5, block: 7.5 };
     const speed = speedBase[kind] * this.profile.shotSpeed * this.skill;
     const spin = spinFor(kind, 1, 0.7 + 0.3 * this.skill);
@@ -460,7 +473,7 @@ export class AIEngine {
     const kinds: SpinKind[] = ['backspin', 'sidespin', 'topspin'];
     const kind = kinds[Math.floor(this.rng() * kinds.length)];
     const zone = this.chooseZone();
-    const target2 = this.zoneToPoint(zone, this.handedness);
+    const target2 = this.zoneToPoint(zone, this.handedness, true);
     const spin = spinFor(kind, 1, 0.8);
     const sol = this.solveServe(contact, target2, spin);
     const plan: StrokePlan = {

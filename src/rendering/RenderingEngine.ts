@@ -9,7 +9,7 @@ import { createNeonFloor } from './NeonFloor';
 import { createTable } from './TableModel';
 import { HumanOpponent, OPPONENT_VARIANTS, type OpponentVariant } from './humanoid/HumanOpponent';
 import { OpponentAnimator, type OpponentFrameInput } from './humanoid/OpponentAnimator';
-import { applyPaddlePose, createProceduralPaddle, loadPaddle } from './PaddleModel';
+import { applyPaddlePose, createProceduralPaddle, loadPaddle, setPaddleGhost } from './PaddleModel';
 import { BallView } from './BallView';
 import type { PaddlePose } from '../ai/StrokeAnimator';
 
@@ -276,6 +276,7 @@ export class RenderingEngine {
     if (input.opponent) this.animator.update(input.opponent);
     if (input.playerPaddle) {
       applyPaddlePose(this.playerPaddle, input.playerPaddle);
+      setPaddleGhost(this.playerPaddle, !!input.playerPaddle.ghost);
       this.playerPaddle.visible = true;
     } else this.playerPaddle.visible = false;
     if (input.ball && input.ball.visible) {

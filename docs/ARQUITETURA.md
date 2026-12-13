@@ -5,7 +5,7 @@ Unidades em metros, segundos e radianos. Origem no centro da mesa, no chão. +Z 
 ## Laço principal
 
 - Física em passo fixo de **240 Hz** (`core/FixedLoop.ts`), independente do FPS; o desenho interpola entre estados.
-- Visão computacional num **Web Worker** de módulo (`vision/vision.worker.ts`), no ritmo da câmera. Cada resultado tem carimbo de tempo; o jogo compensa o atraso prevendo a pose para o instante de cada passo da física.
+- Visão computacional num **Web Worker** de módulo (`vision/vision.worker.ts`), no ritmo da câmera. Cada resultado tem carimbo de tempo. O jogo não prevê a pose (a previsão amplificava o tremido da webcam): a raquete desenhada é a medida, com o atraso da câmera, e é ela que bate na bola.
 - Os módulos conversam por um `EventBus` tipado (`core/EventBus.ts`, contrato em `game/types.ts`).
 - Qualquer coisa que move uma raquete é um `PaddleDriver` (`game/types.ts`): câmera, mouse, IA ou adversário da rede. O motor do jogo não sabe qual é.
 
@@ -15,7 +15,7 @@ Unidades em metros, segundos e radianos. Origem no centro da mesa, no chão. +Z 
 |---|---|---|
 | CameraManager | `vision/CameraManager.ts` | Permissão, escolha da câmera, resolução e quadros por segundo reais |
 | HumanTrackingEngine | `vision/HumanTrackingEngine.ts` | MediaPipe Pose (full, ou lite em computador lento) + Hands no worker; Hands roda num recorte ampliado em volta do punho da raquete (imagem da câmera em resolução cheia). Quadril e ombros filtrados na imagem (One Euro), corpo em metros (escala pelos ombros), punho da raquete corrigido pelo punho da mão, corpo continua presente por 0,3 s numa falha curta |
-| PaddleTrackingEngine | `vision/PaddleTrackingEngine.ts`, `vision/GripModel.ts`, `vision/MotionFilter.ts` | Raquete por várias pistas: mão (Hands) + pegada aprendida, pontos da mão do Pose, antebraço e cor da borracha. Cada pista prevê o centro da lâmina na imagem; a mancha de cor só entra se estiver no portão previsto e com tamanho de lâmina; fusão pelo inverso da variância; confiança pela incerteza final. Centro filtrado por Kalman de aceleração constante (prevê a posição no atraso). Fontes: `cor+mão`, `cor+punho`, `cor+braço`, `mão`, `punho`, `braço`, `cor` |
+| PaddleTrackingEngine | `vision/PaddleTrackingEngine.ts`, `vision/GripModel.ts`, `vision/MotionFilter.ts` | Raquete por várias pistas: mão (Hands) + pegada aprendida, pontos da mão do Pose, antebraço e cor da borracha. Cada pista prevê o centro da lâmina na imagem; a mancha de cor só entra se estiver no portão previsto e com tamanho de lâmina; fusão pelo inverso da variância; confiança pela incerteza final. A profundidade vem só do punho + pegada (a cor só refina lado e altura), presa ao alcance do braço, com o viés de cada pista corrigido na troca de pista. Centro filtrado por Kalman de aceleração constante robusto (salto isolado ignorado, golpe confirmado por dois quadros, Huber). Fontes: `cor+mão`, `cor+punho`, `cor+braço`, `mão`, `punho`, `braço`, `cor` |
 | Detector de cor treinado | `vision/ColorLearner.ts`, `vision/ColorSegmenter.ts` | Histogramas YCbCr (2048 caixas) da borracha (quadrado da calibração) e do resto da imagem; tabela de razão de verossimilhança por face com limiar que sobe até o fundo confundir no máximo 0,3%; manchas por componentes conectados com solidez (quanto parece uma elipse) |
 | MotionAnalysisEngine | `vision/MotionAnalysisEngine.ts` | Fases do golpe (preparação, execução, finalização) e tipo (forehand/backhand, topspin, backspin, sidespin, smash, bloqueio, saque) |
 | CalibrationEngine | `vision/CalibrationEngine.ts`, `ui/calibrationScreen.ts` | 12 passos com aprovação por medida real; perfil salvo no navegador (`vision/profile.ts`) |
@@ -30,11 +30,12 @@ Unidades em metros, segundos e radianos. Origem no centro da mesa, no chão. +Z 
 ## Toque da raquete real (`game/drivers/CameraDriver.ts`)
 
 A cada passo de 240 Hz:
-1. A pose da raquete para o instante do passo vem do rastreador (amostra + velocidade + atraso medido) e corrige suavemente a pose atual.
-2. **Validação temporal:** amostra com no máximo 120 ms e confiança mínima de 35%.
-3. **Validação espacial:** a bola precisa cruzar o plano da lâmina dentro do raio da lâmina mais a tolerância (2 cm de medida + até 6 cm se a assistência estiver ligada + até 3 cm pela confiança).
-4. A bola precisa estar se aproximando da face.
-5. A saída vem do impulso físico (restituição e atrito da borracha) com a velocidade medida da raquete. A assistência, se escolhida, só corrige a direção depois, e o toque fica marcado como assistido.
+1. A pose medida da raquete (sem previsão) mais o deslocamento da centralização vira o alvo, preso ao limitador (18 cm antes da linha branca do fundo, nunca dentro da mesa). A raquete desliza até o alvo em ~30 ms. Antes de centralizar ela fica no meio da linha, fora da mesa.
+2. **Inclinação:** a medida pesa 80% e a face virada para a mesa 20% (a inclinação é a medida mais fraca de uma webcam).
+3. **Validação temporal:** imagem com no máximo 250 ms e confiança mínima de 20%. Fora disso a raquete fica translúcida e não bate.
+4. **Validação espacial:** a bola cruza o plano da lâmina, ou entra na "casca" da lâmina (3,5 a 9,5 cm de tolerância de profundidade, mais no saque), dentro da elipse da lâmina mais a tolerância das bordas (2 cm + até 6 cm de assistência + até 3 cm pela confiança).
+5. A bola precisa estar se aproximando da face. Se a face estiver a mais de 45 graus da direção de onde a bola vem, ela gira só até 45 graus (toque marcado como tolerante).
+6. A saída vem do impulso físico (restituição e atrito da borracha) com a velocidade medida da raquete. A assistência, se escolhida, só corrige a direção depois, e o toque fica marcado como assistido.
 
 ## Online (`net/`)
 

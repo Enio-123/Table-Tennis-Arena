@@ -17,9 +17,10 @@ Sem câmera dá para jogar tudo no **mouse** (o toque é assistido e isso aparec
 
 1. Menu > **Calibração** (12 passos, uns 2 minutos). Ela mede a câmera, a luz, o seu enquadramento, a sua distância, qual mão segura a raquete, as cores das duas faces (o detector de cor é treinado com o seu quarto: não precisa esconder a raquete nem trocar de roupa), o tamanho da raquete e a sua pegada, a sua área de jogo e a altura da mesa, e termina com um teste de golpes no ar. Passos obrigatórios só aprovam com medidas reais; a cor nunca reprova sozinha, porque a raquete também é seguida pela mão.
 2. Menu > **Jogar** > Controle: **Câmera + raquete**.
-3. A raquete virtual segue a sua. O toque na bola acontece quando a bola cruza o plano da lâmina rastreada; a saída vem da física, com a velocidade e o ângulo medidos da sua raquete.
-4. **Saque:** jogue a bola para cima com a mão livre (ou aperte espaço) e bata na descida.
-5. O canto da tela mostra câmera, corpo e raquete (verde/amarelo/vermelho) e avisa quando o rastreamento falha. A miniatura da câmera pode ser desligada em Configurações.
+3. A raquete começa no meio da linha de fundo, fora da mesa. Segure a raquete parada na sua frente por meio segundo: essa posição vira o meio da linha e a partida começa (tecla **C** ou **Centralizar raquete** na pausa centraliza de novo). Para frente ela para antes da linha branca e nunca entra na mesa.
+4. A raquete virtual segue a sua, com o atraso da câmera (~0,1 s): bata um pouquinho antes. A raquete que aparece é a que bate na bola; o toque acontece quando a bola passa pela lâmina, e a saída vem da física, com a velocidade e o ângulo medidos. Raquete translúcida = rastreamento fraco naquele instante, ela não bate.
+5. **Saque:** jogue a bola para cima com a mão livre (ou aperte espaço) e bata na descida.
+6. O canto da tela mostra câmera, corpo e raquete (verde/amarelo/vermelho) e avisa quando o rastreamento falha. A miniatura da câmera pode ser desligada em Configurações.
 
 A **assistência** (Configurações) é opcional: aumenta a tolerância do toque e corrige a direção da devolução. Todo toque assistido fica marcado no HUD e no relatório.
 
@@ -30,6 +31,7 @@ A **assistência** (Configurações) é opcional: aumenta a tolerância do toque
 | Mover a raquete | mover o mouse | mover a raquete real |
 | Sacar | clique (lança) e mover para bater | gesto da mão livre ou espaço |
 | Pausar | Esc | Esc |
+| Centralizar a raquete | - | C (ou "Centralizar raquete" na pausa) |
 | Monitor de desempenho | F3 | F3 |
 
 ## Modos
