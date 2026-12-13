@@ -1,0 +1,114 @@
+import type { Quality } from '../rendering/RenderingEngine';
+import type { Difficulty } from '../ai/AIEngine';
+
+export type ControlMode = 'camera' | 'mouse';
+export type Handedness = 'destro' | 'canhoto';
+export type AssistLevel = 'nenhuma' | 'leve' | 'media' | 'alta';
+
+export interface Settings {
+  quality: Quality;
+  /** Baixa a resolução sozinha quando o FPS cai (e volta quando sobra folga). */
+  autoResolution: boolean;
+  showPerf: boolean;
+  fov: number;
+  control: ControlMode;
+  handedness: Handedness;
+  cameraId: string;
+  cameraPreview: boolean;
+  assist: AssistLevel;
+  /** Multiplica o alcance real do braço e do passo lateral (salas pequenas). */
+  reach: number;
+  volumeMaster: number;
+  volumeEffects: number;
+  volumeUi: number;
+  ballTrail: boolean;
+  difficulty: Difficulty;
+  bestOf: number;
+  playerName: string;
+}
+
+export const DEFAULT_SETTINGS: Settings = {
+  quality: 'alta',
+  autoResolution: true,
+  showPerf: false,
+  fov: 62,
+  control: 'mouse',
+  handedness: 'destro',
+  cameraId: '',
+  cameraPreview: true,
+  assist: 'leve',
+  reach: 1,
+  volumeMaster: 0.8,
+  volumeEffects: 0.9,
+  volumeUi: 0.6,
+  ballTrail: true,
+  difficulty: 'intermediario',
+  bestOf: 3,
+  playerName: 'Jogador',
+};
+
+/** Quanto a devolução é puxada para a devolução ideal (0 = física pura). */
+export const ASSIST_AMOUNT: Record<AssistLevel, number> = { nenhuma: 0, leve: 0.25, media: 0.5, alta: 0.75 };
+
+const KEY = 'tta.settings.v1';
+
+export interface KeyValueStore {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
+/** Armazena em localStorage quando existe; senão, só em memória (navegação privada). */
+export function defaultStore(): KeyValueStore {
+  try {
+    const ls = globalThis.localStorage;
+    const probe = '__tta_probe__';
+    ls.setItem(probe, '1');
+    ls.removeItem(probe);
+    return ls;
+  } catch {
+    const mem = new Map<string, string>();
+    return {
+      getItem: (k) => mem.get(k) ?? null,
+      setItem: (k, v) => void mem.set(k, v),
+      removeItem: (k) => void mem.delete(k),
+    };
+  }
+}
+
+export class SettingsStore {
+  private value: Settings;
+  private listeners = new Set<(s: Settings) => void>();
+
+  constructor(private readonly store: KeyValueStore = defaultStore()) {
+    this.value = { ...DEFAULT_SETTINGS };
+    const raw = store.getItem(KEY);
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as Partial<Settings>;
+        for (const k of Object.keys(DEFAULT_SETTINGS) as (keyof Settings)[]) {
+          if (parsed[k] !== undefined && typeof parsed[k] === typeof DEFAULT_SETTINGS[k]) {
+            (this.value as unknown as Record<string, unknown>)[k] = parsed[k];
+          }
+        }
+      } catch {
+        // Configuração corrompida: volta ao padrão.
+      }
+    }
+  }
+
+  get(): Settings {
+    return this.value;
+  }
+
+  set<K extends keyof Settings>(key: K, v: Settings[K]): void {
+    this.value = { ...this.value, [key]: v };
+    this.store.setItem(KEY, JSON.stringify(this.value));
+    for (const l of this.listeners) l(this.value);
+  }
+
+  onChange(fn: (s: Settings) => void): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+}
