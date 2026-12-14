@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as THREE from 'three';
+import type { SmoothMode } from '../src/game/drivers/Smoother2D';
 import { CameraDriver, PADDLE_HOME, PADDLE_LIMITS, PLANE_2D, type TrackingSource } from '../src/game/drivers/CameraDriver';
 import { HOLD_2D, Pointer2D, shoulderMeters } from '../src/game/drivers/Pointer2D';
 import { GameEngine, IdleDriver } from '../src/game/GameEngine';
@@ -228,7 +229,7 @@ function realFor(p2: Pointer2D, gx: number, gy: number, z: number, view?: View):
   return new THREE.Vector3(-(cx - HIPS_CAM.x) + HIPS_GAME.x, -(cy - HIPS_CAM.y) + HIPS_GAME.y, z);
 }
 
-function session(opts: { balls: number; seed: number; fps?: number; latency?: number; lead?: number; blob?: boolean; webcam?: boolean; view?: View; assist?: number }) {
+function session(opts: { balls: number; seed: number; fps?: number; latency?: number; lead?: number; blob?: boolean; webcam?: boolean; view?: View; assist?: number; smooth?: SmoothMode }) {
   vi.spyOn(Math, 'random').mockImplementation(mulberry32(opts.seed));
   const game = new GameEngine(
     { near: new IdleDriver('near'), far: new IdleDriver() },
@@ -237,7 +238,7 @@ function session(opts: { balls: number; seed: number; fps?: number; latency?: nu
   let now = 0;
   const clock = () => now;
   const cam = new Cam2D(clock, { fps: opts.fps ?? 30, latency: opts.latency ?? 0.06, blob: opts.blob ?? true, webcam: opts.webcam, view: opts.view });
-  const driver = new CameraDriver(cam, game.predictor, game.solver, { handedness: 'destro', preview: false, clock, mode: '2d' });
+  const driver = new CameraDriver(cam, game.predictor, game.solver, { handedness: 'destro', preview: false, clock, mode: '2d', smooth: opts.smooth });
   driver.assist = opts.assist ?? 0.25;
   const p2 = driver.p2!;
   // Centralizar: raquete parada na frente do corpo (a raquete do jogo começa no meio, fora da mesa).
@@ -285,13 +286,13 @@ function session(opts: { balls: number; seed: number; fps?: number; latency?: nu
 }
 
 /** Treino de saque com o jogador sintético: levanta a mão livre, espera a bola cair e bate. */
-function serveSession(opts: { serves: number; seed: number; fps: number; latency: number; lead: number; webcam: boolean; view?: View }) {
+function serveSession(opts: { serves: number; seed: number; fps: number; latency: number; lead: number; webcam: boolean; view?: View; smooth?: SmoothMode }) {
   vi.spyOn(Math, 'random').mockImplementation(mulberry32(opts.seed));
   const game = new GameEngine({ near: new IdleDriver('near'), far: new IdleDriver() }, { mode: 'serve-practice', bestOf: 1, pointsPerGame: 11, firstServer: 'near' });
   let now = 0;
   const clock = () => now;
   const cam = new Cam2D(clock, { fps: opts.fps, latency: opts.latency, blob: true, webcam: opts.webcam, view: opts.view });
-  const driver = new CameraDriver(cam, game.predictor, game.solver, { handedness: 'destro', preview: false, clock, mode: '2d' });
+  const driver = new CameraDriver(cam, game.predictor, game.solver, { handedness: 'destro', preview: false, clock, mode: '2d', smooth: opts.smooth });
   driver.assist = 0.25;
   const p2 = driver.p2!;
   cam.hold = REST.clone();
@@ -384,67 +385,71 @@ describe('Modo 2D com a câmera sintética e o rastreamento real', () => {
     expect(moved).toBeLessThan(0.45);
   });
 
-  it('webcam limpa, 30 quadros/s: devolve como o mouse e nunca entra na mesa', () => {
-    const { hits, balls, game, minZ, maxZ } = session({ balls: 30, seed: 41 });
-    expect(balls).toBe(30);
-    expect(hits.length).toBeGreaterThanOrEqual(28);
-    expect(game.training.inTable).toBeGreaterThanOrEqual(22);
-    // Toque decidido pela câmera (não é o mouse), com a direção assistida e marcada assim.
-    for (const h of hits) {
-      expect(h.scripted).toBe(false);
-      expect(h.assist).toBe(1);
-    }
-    // Limitador: a raquete fica sempre antes da linha branca, no plano automático.
-    expect(minZ).toBeGreaterThanOrEqual(PADDLE_LIMITS.zMin - 1e-6);
-    expect(maxZ).toBeLessThanOrEqual(PADDLE_LIMITS.zMax + 1e-6);
-  });
-
-  it('como no vídeo do Enio: 15 quadros/s, 0,1 s de atraso, ruído de webcam, colado na câmera sem o quadril na imagem', () => {
-    const { hits, balls, game, centeredAt } = session({ balls: 30, seed: 43, fps: 15, latency: 0.1, lead: 0.15, webcam: true, view: { dist: 1.1, up: 0.25 } });
-    expect(centeredAt).toBeGreaterThan(0);
-    expect(balls).toBe(30);
-    expect(hits.length).toBeGreaterThanOrEqual(24);
-    expect(game.training.inTable).toBeGreaterThanOrEqual(15);
-  });
-
-  it('saque no 2D: a mão livre sobe, a bola sobe e a raquete bate na descida (limpa e como no vídeo)', () => {
-    for (const sc of [
-      { fps: 30, latency: 0.06, lead: 0.1, webcam: false, view: undefined, minHits: 9, minValid: 8 },
-      { fps: 15, latency: 0.1, lead: 0.15, webcam: true, view: { dist: 1.1, up: 0.25 }, minHits: 8, minValid: 7 },
-    ]) {
-      const r = serveSession({ serves: 10, seed: 61, ...sc });
-      expect(r.tosses).toBeGreaterThanOrEqual(10);
-      expect(r.hits).toBeGreaterThanOrEqual(sc.minHits);
-      expect(r.valid).toBeGreaterThanOrEqual(sc.minValid);
-    }
-  });
-
-  it('raquete real parada com ruído de webcam a 15 quadros/s: a do jogo não treme', () => {
-    let now = 0;
-    const cam = new Cam2D(() => now, { fps: 15, latency: 0.1, blob: true, webcam: true, view: { dist: 1.1, up: 0.25 } });
-    const g = new GameEngine({ near: new IdleDriver('near'), far: new IdleDriver() }, { mode: 'machine', bestOf: 1, pointsPerGame: 11, firstServer: 'far' });
-    const driver = new CameraDriver(cam, g.predictor, g.solver, { handedness: 'destro', preview: false, clock: () => now, mode: '2d' });
-    const body = { center0: new THREE.Vector3(), center1: new THREE.Vector3(), normal0: new THREE.Vector3(), normal1: new THREE.Vector3(), up: new THREE.Vector3(), velocity: new THREE.Vector3(), confidence: 0, sampleAge: 0 };
-    const ctx = { ball: g.physics.ball, ballInPlay: false, state: 'serve-wait', serving: false, receiving: false, time: 0, opponentHitTime: 0, opponentHitWasServe: false };
-    cam.hold = REST.clone();
-    const xs: number[] = [], ys: number[] = [];
-    for (let i = 0; i < 240 * 6; i++) {
-      now += FIXED_DT;
-      cam.refresh();
-      driver.step(body as never, ctx as never, FIXED_DT);
-      if (now > 2) {
-        const c = driver.renderPose()!.center;
-        xs.push(c.x);
-        ys.push(c.y);
+  // Como era até a 1.3.1 (degraus) e o padrão da 1.4 (Equilibrado: quadros intermediários).
+  for (const [smooth, label] of [['degraus', 'degraus'], ['auto', 'Equilibrado']] as [SmoothMode, string][]) {
+    it(`${label}: webcam limpa, 30 quadros/s: devolve como o mouse e nunca entra na mesa`, () => {
+      const { hits, balls, game, minZ, maxZ } = session({ balls: 30, seed: 41, smooth });
+      expect(balls).toBe(30);
+      expect(hits.length).toBeGreaterThanOrEqual(28);
+      expect(game.training.inTable).toBeGreaterThanOrEqual(22);
+      // Toque decidido pela câmera (não é o mouse), com a direção assistida e marcada assim.
+      for (const h of hits) {
+        expect(h.scripted).toBe(false);
+        expect(h.assist).toBe(1);
       }
-    }
-    const rms = (a: number[]) => {
-      const m = a.reduce((s, v) => s + v, 0) / a.length;
-      return Math.sqrt(a.reduce((s, v) => s + (v - m) ** 2, 0) / a.length);
-    };
-    expect(driver.isReady()).toBe(true);
-    expect(rms(xs)).toBeLessThan(0.015);
-    expect(rms(ys)).toBeLessThan(0.015);
-    expect(Math.max(...xs) - Math.min(...xs)).toBeLessThan(0.08);
-  });
+      // Limitador: a raquete fica sempre antes da linha branca, no plano automático.
+      expect(minZ).toBeGreaterThanOrEqual(PADDLE_LIMITS.zMin - 1e-6);
+      expect(maxZ).toBeLessThanOrEqual(PADDLE_LIMITS.zMax + 1e-6);
+    });
+
+    it(`${label}: como no vídeo do Enio: 15 quadros/s, 0,1 s de atraso, ruído de webcam, colado na câmera sem o quadril na imagem`, () => {
+      const { hits, balls, game, centeredAt } = session({ balls: 30, seed: 43, fps: 15, latency: 0.1, lead: 0.15, webcam: true, view: { dist: 1.1, up: 0.25 }, smooth });
+      expect(centeredAt).toBeGreaterThan(0);
+      expect(balls).toBe(30);
+      expect(hits.length).toBeGreaterThanOrEqual(24);
+      expect(game.training.inTable).toBeGreaterThanOrEqual(15);
+    });
+
+    it(`${label}: saque no 2D: a mão livre sobe, a bola sobe e a raquete bate na descida (limpa e como no vídeo)`, () => {
+      for (const sc of [
+        { fps: 30, latency: 0.06, lead: 0.1, webcam: false, view: undefined, minHits: 9, minValid: 8 },
+        { fps: 15, latency: 0.1, lead: 0.15, webcam: true, view: { dist: 1.1, up: 0.25 }, minHits: 8, minValid: 7 },
+      ]) {
+        const r = serveSession({ serves: 10, seed: 61, ...sc, smooth });
+        expect(r.tosses).toBeGreaterThanOrEqual(10);
+        expect(r.hits).toBeGreaterThanOrEqual(sc.minHits);
+        expect(r.valid).toBeGreaterThanOrEqual(sc.minValid);
+      }
+    });
+
+    it(`${label}: raquete real parada com ruído de webcam a 15 quadros/s: a do jogo não treme`, () => {
+      let now = 0;
+      const cam = new Cam2D(() => now, { fps: 15, latency: 0.1, blob: true, webcam: true, view: { dist: 1.1, up: 0.25 } });
+      const g = new GameEngine({ near: new IdleDriver('near'), far: new IdleDriver() }, { mode: 'machine', bestOf: 1, pointsPerGame: 11, firstServer: 'far' });
+      const driver = new CameraDriver(cam, g.predictor, g.solver, { handedness: 'destro', preview: false, clock: () => now, mode: '2d', smooth });
+      const body = { center0: new THREE.Vector3(), center1: new THREE.Vector3(), normal0: new THREE.Vector3(), normal1: new THREE.Vector3(), up: new THREE.Vector3(), velocity: new THREE.Vector3(), confidence: 0, sampleAge: 0 };
+      const ctx = { ball: g.physics.ball, ballInPlay: false, state: 'serve-wait', serving: false, receiving: false, time: 0, opponentHitTime: 0, opponentHitWasServe: false };
+      cam.hold = REST.clone();
+      const xs: number[] = [], ys: number[] = [];
+      for (let i = 0; i < 240 * 6; i++) {
+        now += FIXED_DT;
+        cam.refresh();
+        driver.step(body as never, ctx as never, FIXED_DT);
+        if (now > 2) {
+          const c = driver.renderPose()!.center;
+          xs.push(c.x);
+          ys.push(c.y);
+        }
+      }
+      const rms = (a: number[]) => {
+        const m = a.reduce((s, v) => s + v, 0) / a.length;
+        return Math.sqrt(a.reduce((s, v) => s + (v - m) ** 2, 0) / a.length);
+      };
+      expect(driver.isReady()).toBe(true);
+      expect(rms(xs)).toBeLessThan(0.015);
+      expect(rms(ys)).toBeLessThan(0.015);
+      expect(Math.max(...xs) - Math.min(...xs)).toBeLessThan(0.08);
+    });
+  }
 });
+

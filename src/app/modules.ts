@@ -4,6 +4,11 @@ import { CameraDriver } from '../game/drivers/CameraDriver';
 import { openCalibration } from '../ui/calibrationScreen';
 import { openRooms } from '../ui/roomsScreen';
 import { keep30Text } from '../vision/cameraRates';
+import type { CameraSmooth } from './Settings';
+import type { SmoothMode } from '../game/drivers/Smoother2D';
+
+/** Opção das Configurações -> desenho entre quadros no modo 2D. */
+const SMOOTH: Record<CameraSmooth, SmoothMode> = { equilibrado: 'auto', liso: 'interpolacao', rapido: 'previsao' };
 
 /**
  * Liga a câmera (um único VisionSystem para calibração e partidas), a
@@ -30,9 +35,14 @@ export function createModules(app: App): AppModules {
       return (game) => {
         const s = app.settings.get();
         v.reach = s.reach;
-        v.keep30.enabled = s.keep30;
+        v.keep30.enabled = s.keep30Auto;
         v.motion.handedness = s.handedness;
-        const d = new CameraDriver(v, game.predictor, game.solver, { handedness: s.handedness, preview: s.cameraPreview, mode: s.cameraMode === '3d' ? '3d' : '2d' });
+        const d = new CameraDriver(v, game.predictor, game.solver, {
+          handedness: s.handedness,
+          preview: s.cameraPreview,
+          mode: s.cameraMode === '3d' ? '3d' : '2d',
+          smooth: SMOOTH[s.cameraSmooth] ?? 'auto',
+        });
         v.start(s.cameraId || v.profile.cameraId).catch((err: Error) => {
           d.failure = err.message;
         });
@@ -54,7 +64,7 @@ export function createModules(app: App): AppModules {
     },
     showCalibration: (a, then) => {
       const v = getVision();
-      v.keep30.enabled = a.settings.get().keep30;
+      v.keep30.enabled = a.settings.get().keep30Auto;
       a.scenePaused = true;
       openCalibration(v, {
         mount: (el) => a.mount(el),

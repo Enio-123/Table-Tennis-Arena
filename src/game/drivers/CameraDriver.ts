@@ -16,6 +16,7 @@ import type { TrackingSample, StrokeSample } from '../../analysis/PerformanceAna
 import type { TrackingStatus } from '../../ui/Hud';
 import type { Keep30State } from '../../vision/Keep30';
 import { cameraChip, rateMessage, type CameraRates } from '../../vision/cameraRates';
+import { Smoother2D, type SmoothMode } from './Smoother2D';
 import { drawPreview } from '../../ui/preview';
 import { Pointer2D } from './Pointer2D';
 import { returnShot, serveShot, strokeFromMotion } from '../ShotModel';
@@ -215,6 +216,11 @@ export class CameraDriver implements PaddleDriver {
   /** Modo 2D (null no modo 3D). */
   readonly p2: Pointer2D | null;
   private plane2 = PLANE_2D;
+  /** Quadros intermediários da raquete entre as medidas da câmera (modo 2D). */
+  private smooth = new Smoother2D();
+  private smoothT = -1;
+  /** Quando chegou a última medida (relógio do driver, s). */
+  private lastSampleAt = 0;
   private prevBall2: THREE.Vector3 | null = null;
   private rngState = 0x2d2d2d;
   /** A face vermelha está virada para a mesa (forehand de quem segura com a vermelha na frente). */
@@ -261,12 +267,15 @@ export class CameraDriver implements PaddleDriver {
       autoCenter?: boolean;
       /** '2d' (padrão do jogo) ou '3d'. Sem valor = '3d' (testes antigos). */
       mode?: CameraMode;
+      /** Quadros intermediários da raquete no 2D. Sem valor = 'degraus' (como até a 1.3.1). */
+      smooth?: SmoothMode;
     },
   ) {
     src.listeners.add(this.onTrack);
     // No 2D o alcance da calibração (passos numa sala pequena) não entra: o braço já cobre a mesa.
     this.p2 = opts.mode === '2d' ? new Pointer2D(PADDLE_HOME, () => this.src.profile, () => GAIN_2D * (this.src.reach ?? 1)) : null;
     if (this.p2) this.center.z = PLANE_2D;
+    this.smooth.mode = opts.smooth ?? 'degraus';
     if (opts.autoCenter === false) {
       this.recentering = null;
       this.snapNext = true;
@@ -373,17 +382,32 @@ export class CameraDriver implements PaddleDriver {
     const age = ps ? Math.max(0, wall1 - ps.t) : 1;
     if (live && ps) {
       const L = PADDLE_LIMITS;
-      const tx = THREE.MathUtils.clamp(p2.pos.x, L.xMin, L.xMax);
-      const ty = THREE.MathUtils.clamp(p2.pos.y, L.yMin, L.yMax);
+      // Medida nova do filtro: entra no gerador de quadros intermediários.
+      if (p2.lastT > this.smoothT) {
+        if (this.smoothT < 0) this.smooth.reset(p2.pos.x, p2.pos.y);
+        this.smoothT = p2.lastT;
+        this.smooth.push({ t: p2.lastT, at: this.lastSampleAt, x: p2.pos.x, y: p2.pos.y, vx: p2.vel.x, vy: p2.vel.y });
+      }
+      this.smooth.update(wall1, dt);
+      const tx = THREE.MathUtils.clamp(this.smooth.x, L.xMin, L.xMax);
+      const ty = THREE.MathUtils.clamp(this.smooth.y, L.yMin, L.yMax);
       if (this.snapNext) {
         this.center.x = tx;
         this.center.y = ty;
         this.snapNext = false;
       }
-      const tau = wall1 < this.blendUntil ? RECENTER_BLEND_TAU : TAU_2D;
-      const k = 1 - Math.exp(-dt / tau);
-      this.center.x += (tx - this.center.x) * k;
-      this.center.y += (ty - this.center.y) * k;
+      if (wall1 < this.blendUntil) {
+        const k = 1 - Math.exp(-dt / RECENTER_BLEND_TAU);
+        this.center.x += (tx - this.center.x) * k;
+        this.center.y += (ty - this.center.y) * k;
+      } else if (this.smooth.mode === 'degraus') {
+        const k = 1 - Math.exp(-dt / TAU_2D);
+        this.center.x += (THREE.MathUtils.clamp(p2.pos.x, L.xMin, L.xMax) - this.center.x) * k;
+        this.center.y += (THREE.MathUtils.clamp(p2.pos.y, L.yMin, L.yMax) - this.center.y) * k;
+      } else {
+        this.center.x = tx;
+        this.center.y = ty;
+      }
       this.vel.set(p2.vel.x, p2.vel.y, 0);
       conf = ps.confidence;
     } else {
@@ -480,6 +504,7 @@ export class CameraDriver implements PaddleDriver {
   recenter(): void {
     this.recentering = { since: -1, sum: new THREE.Vector3(), n: 0 };
     this.p2?.startRecenter();
+    this.smoothT = -1;
   }
 
   /** Já centralizou (a partida pode começar). */
@@ -677,6 +702,7 @@ export class CameraDriver implements PaddleDriver {
 
   private onTrack = (st: TrackState): void => {
     const body = st.body, ps = st.paddle;
+    this.lastSampleAt = this.clock();
     if (this.p2) {
       const now = st.result.t / 1000;
       if (!this.recentering && !this.p2.ref && ps?.present && ps.img && body?.present) {

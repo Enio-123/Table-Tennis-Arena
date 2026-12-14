@@ -6,6 +6,12 @@ export type Handedness = 'destro' | 'canhoto';
 export type AssistLevel = 'nenhuma' | 'leve' | 'media' | 'alta';
 /** Como a câmera move a raquete: 2D (lado e altura medidos, padrão) ou 3D (experimental). */
 export type CameraMode = '2d' | '3d';
+/**
+ * Como a raquete é desenhada entre os quadros da câmera no 2D: equilibrado
+ * (padrão), liso (sem passar do ponto, mais atraso) ou rápido (menos atraso,
+ * passa mais do ponto ao parar de repente).
+ */
+export type CameraSmooth = 'equilibrado' | 'liso' | 'rapido';
 
 export interface Settings {
   quality: Quality;
@@ -19,12 +25,15 @@ export interface Settings {
   cameraPreview: boolean;
   assist: AssistLevel;
   cameraMode: CameraMode;
+  cameraSmooth: CameraSmooth;
   /**
-   * Com pouca luz a webcam cai para metade dos quadros: ligado, o jogo trava a
-   * exposição para manter os quadros (só se a câmera deixar, medindo antes e
-   * depois; a imagem fica mais escura).
+   * Com pouca luz a webcam cai para metade dos quadros: ligado (padrão desde a
+   * 1.4), o jogo percebe e trava a exposição sozinho para manter os quadros
+   * (só se a câmera deixar, medindo antes e depois e desfazendo se não ajudar;
+   * a imagem fica mais escura). Chave nova na 1.4: o "desligado" padrão da
+   * 1.3.1 não fica guardado.
    */
-  keep30: boolean;
+  keep30Auto: boolean;
   /** Multiplica o alcance real do braço e do passo lateral (salas pequenas). */
   reach: number;
   volumeMaster: number;
@@ -47,7 +56,8 @@ export const DEFAULT_SETTINGS: Settings = {
   cameraPreview: true,
   assist: 'leve',
   cameraMode: '2d',
-  keep30: false,
+  cameraSmooth: 'equilibrado',
+  keep30Auto: true,
   reach: 1,
   volumeMaster: 0.8,
   volumeEffects: 0.9,

@@ -53,6 +53,20 @@ describe('Configurações salvas no navegador', () => {
     const broken = memoryStore({ [Object.keys(store.data)[0]]: '{quebrado' });
     expect(new SettingsStore(broken).get()).toEqual(DEFAULT_SETTINGS);
   });
+
+  it('1.4: "Manter 30 quadros" vem ligado mesmo para quem salvou as configurações na 1.3.1 (lá vinha desligado)', () => {
+    const store = memoryStore();
+    new SettingsStore(store).set('handedness', 'canhoto');
+    const key = Object.keys(store.data)[0];
+    // Configuração salva pela 1.3.1: tinha "keep30: false" (o padrão de lá).
+    const old = memoryStore({ [key]: JSON.stringify({ ...JSON.parse(store.data[key]), keep30: false }) });
+    const s = new SettingsStore(old).get();
+    expect(s.keep30Auto).toBe(true);
+    expect(s.handedness).toBe('canhoto');
+    // Movimento da raquete padrão: Equilibrado.
+    expect(s.cameraSmooth).toBe('equilibrado');
+    expect('keep30' in s).toBe(false);
+  });
 });
 
 describe('Histórico de partidas', () => {

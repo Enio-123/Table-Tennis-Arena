@@ -522,9 +522,14 @@ export function settingsScreen(
     group('Prévia da câmera na partida', seg([{ value: true, label: 'Mostrar' } as { value: boolean; label: string }, { value: false, label: 'Esconder' }].map((o) => ({ value: o.value ? 1 : 0, label: o.label })), s.cameraPreview ? 1 : 0, (v) => set('cameraPreview', v === 1))),
     cameraModeGroup(s.cameraMode, (v) => set('cameraMode', v), CAMERA_MODE_NOTE),
     group(
+      'Movimento da raquete (câmera 2D)',
+      seg([{ value: 'equilibrado' as const, label: 'Equilibrado' }, { value: 'liso' as const, label: 'Liso' }, { value: 'rapido' as const, label: 'Menor atraso' }], s.cameraSmooth, (v) => set('cameraSmooth', v)),
+      'A câmera manda de 15 a 30 posições por segundo; o jogo desenha a raquete entre elas para não andar em degraus. Equilibrado: pouco atraso e pode passar até 6 cm do ponto quando você para de repente. Liso: quase não passa do ponto, com um pouco mais de atraso. Menor atraso: responde mais rápido e passa mais do ponto.',
+    ),
+    group(
       'Manter 30 quadros com pouca luz',
-      seg([{ value: 1, label: 'Ligado' }, { value: 0, label: 'Desligado' }], s.keep30 ? 1 : 0, (v) => set('keep30', v === 1)),
-      'Com pouca luz muita webcam cai de 30 para 15 quadros por segundo. Ligado, o jogo trava a exposição da câmera para manter os quadros, só se a câmera deixar e se melhorar de verdade (ele mede antes e depois e desfaz se não ajudar). A imagem fica mais escura; ao sair, a câmera volta ao automático.',
+      seg([{ value: 1, label: 'Ligado' }, { value: 0, label: 'Desligado' }], s.keep30Auto ? 1 : 0, (v) => set('keep30Auto', v === 1)),
+      'Ligado por padrão. Com pouca luz muita webcam cai de 30 para 15 quadros por segundo. O jogo percebe sozinho e trava a exposição da câmera para manter os quadros, só se a câmera deixar e se melhorar de verdade (mede antes e depois e desfaz se não ajudar). A imagem fica mais escura; ao sair, a câmera volta ao automático.',
     ),
     group('Alcance (salas pequenas)', slider('reach', 0.8, 1.8, 0.05, (v) => `${v.toFixed(2)}x`), 'Multiplica o seu movimento. No 3D, 1,00x = movimento real e acima disso um passo curto cobre mais mesa. No 2D, 1,00x já alcança as duas pontas da mesa com o braço.'),
     group('Assistência de contato (câmera)', seg([{ value: 'nenhuma' as const, label: 'Nenhuma' }, { value: 'leve' as const, label: 'Leve' }, { value: 'media' as const, label: 'Média' }, { value: 'alta' as const, label: 'Alta' }], s.assist, (v) => set('assist', v))),
