@@ -196,6 +196,25 @@ describe('Raquete real: toque visão + física', () => {
     const d = new CameraDriver(tracker, new Predictor(), new ShotSolver(), { handedness: 'destro', preview: false, clock: () => 0, autoCenter: false });
     tracker.camera.state = 'abrindo';
     expect(d.status().message).toBe('Abrindo a câmera...');
+    // Câmera com erro mostra o motivo (não fica "abrindo" para sempre).
+    tracker.camera.state = 'erro';
+    (tracker.camera as { error?: string | null }).error = 'A câmera foi desconectada.';
+    expect(d.status().message).toBe('A câmera foi desconectada.');
+    // Câmera do celular: caiu, ligando e vídeo parado têm avisos próprios.
+    const cam = tracker.camera as { isExternal?: boolean; frameAgeMs?: number; error?: string | null };
+    cam.isExternal = true;
+    cam.error = null;
+    expect(d.status().message).toBe('O vídeo do celular parou.');
+    tracker.camera.state = 'iniciando';
+    expect(d.status().message).toBe('Ligando o vídeo do celular...');
+    tracker.camera.state = 'ao-vivo';
+    cam.frameAgeMs = 2000;
+    expect(d.status().message).toContain('O celular parou de mandar imagem');
+    expect(d.status().chip ?? '').toMatch(/^Celular/);
+    cam.isExternal = false;
+    expect(d.status().message).toContain('A câmera parou de mandar imagem');
+    cam.frameAgeMs = 0;
+    tracker.camera.state = 'abrindo';
     tracker.camera.state = 'ao-vivo';
     tracker.workerState = 'carregando';
     expect(d.status().message).toBe('Carregando a visão computacional...');

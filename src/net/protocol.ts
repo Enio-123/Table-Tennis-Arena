@@ -5,28 +5,7 @@ import type { StrokeLabel } from '../game/types';
 /** Versão do protocolo: jogadores com versões diferentes não entram na mesma sala. */
 export const PROTOCOL_VERSION = 1;
 
-/** Letras sem confusão (sem O, 0, I, 1). */
-export const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-export const CODE_LENGTH = 5;
-
-export function makeRoomCode(rand: () => number = Math.random): string {
-  let s = '';
-  for (let i = 0; i < CODE_LENGTH; i++) s += CODE_ALPHABET[Math.floor(rand() * CODE_ALPHABET.length)];
-  return s;
-}
-
-/** Normaliza o que o jogador digitou (maiúsculas, sem espaços ou traços). */
-export function normalizeCode(raw: string): string {
-  return raw.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, CODE_LENGTH);
-}
-
-export function isValidCode(code: string): boolean {
-  return code.length === CODE_LENGTH && [...code].every((c) => CODE_ALPHABET.includes(c));
-}
-
-export function makeId(rand: () => number = Math.random): string {
-  return Math.floor(rand() * 2 ** 32).toString(36) + Math.floor(rand() * 2 ** 32).toString(36);
-}
+export { CODE_ALPHABET, CODE_LENGTH, makeRoomCode, normalizeCode, isValidCode, makeId } from './codes';
 
 export type V3 = [number, number, number];
 
@@ -81,7 +60,17 @@ export type GameMsg =
   | { t: 'quit'; from: string }
   | { t: 'leave'; from: string };
 
-export type NetMsg = RoomMsg | GameMsg;
+/**
+ * Mensagens da câmera do celular (canal tta-cam-CÓDIGO). O celular manda o
+ * vídeo pela conexão direta (WebRTC); o canal só apresenta os dois lados e
+ * troca os dados da conexão (sdp e ice, os mesmos tipos das salas).
+ */
+export type CamMsg =
+  | { t: 'cam-hello'; from: string; role: 'pc' | 'celular'; to?: string; v: number }
+  | { t: 'cam-info'; from: string; to: string; w: number; h: number; fps: number; facing: string; label: string }
+  | { t: 'cam-bye'; from: string; to?: string };
+
+export type NetMsg = RoomMsg | GameMsg | CamMsg;
 
 /** Resumo do placar para os dois lados confirmarem o mesmo resultado. */
 export function resultHash(match: string, games: { near: number; far: number }[], perspective: 'host' | 'guest'): string {

@@ -16,6 +16,8 @@ export interface CameraRates {
   analyzed: number;
   latencyMs: number;
   keep30?: Keep30State;
+  /** Vídeo da câmera do celular pela rede (source = quadros que chegam pelo Wi-Fi). */
+  phone?: boolean;
 }
 
 export type RateIssue = 'escuro' | 'modo' | 'pagina' | 'analise' | null;
@@ -34,7 +36,7 @@ export function cameraChip(r: CameraRates): string {
   const src = Math.round(r.source || r.page || r.analyzed);
   const mode = Math.round(r.mode);
   const a = Math.round(r.analyzed);
-  let s = `Câmera ${src}`;
+  let s = `${r.phone ? 'Celular' : 'Câmera'} ${src}`;
   if (src > 0 && mode >= 24 && src < mode * 0.8) s += ` de ${mode}`;
   s += ' fps';
   s += a > 0 && src > 0 && a < src * 0.8 ? ` · análise ${a}/s` : ` · ${Math.round(r.latencyMs)} ms`;
@@ -48,6 +50,11 @@ export function rateMessage(r: CameraRates): string | null {
   const mode = Math.round(r.mode);
   switch (issue) {
     case 'escuro': {
+      if (r.phone) {
+        // Celular: ou a câmera dele baixou os quadros (pouca luz), ou o Wi-Fi não está dando conta.
+        if (mode > 0 && mode < 24) return `A câmera do celular está em ${mode} quadros/s (pouca luz): acenda a luz ou fique de frente para uma janela`;
+        return `Chegam só ${src}${mode >= 24 ? ` dos ${mode}` : ''} quadros/s do celular: aproxime o celular do roteador (Wi-Fi de 5 GHz se tiver) e feche outros apps nele`;
+      }
       if (mode < 24) return `Câmera mandando só ${src} quadros/s (pouca luz): acenda a luz ou fique de frente para uma janela`;
       const head = `Câmera em ${src} de ${mode} quadros/s`;
       switch (r.keep30) {
@@ -69,6 +76,7 @@ export function rateMessage(r: CameraRates): string | null {
       }
     }
     case 'modo':
+      if (r.phone) return `A câmera do celular está em ${mode} quadros/s (pouca luz): acenda a luz ou fique de frente para uma janela`;
       return `Esta câmera só oferece ${mode} quadros/s ao navegador: golpes rápidos podem escapar`;
     case 'pagina':
       return `O jogo só está pegando ${Math.round(r.page)} dos ${src} quadros da câmera: use Gráficos Baixa`;

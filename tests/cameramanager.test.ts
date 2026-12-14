@@ -99,6 +99,30 @@ describe('CameraManager: pedido à câmera e quadros medidos', () => {
     expect(cam.mode?.frameRate).toBe(30);
   });
 
+  it('câmera salva não está ligada: abre a padrão do sistema em vez de dizer que não há câmera', async () => {
+    const { CameraManager } = await import('../src/vision/CameraManager');
+    const track = new FakeTrack({ width: 1280, height: 720, frameRate: 30 });
+    const calls = stubGum(async (c) => {
+      const v = c.video as MediaTrackConstraints;
+      if (v && typeof v === 'object' && v.deviceId) throw Object.assign(new Error('x'), { name: 'OverconstrainedError' });
+      return fakeStream(track);
+    });
+    const cam = new CameraManager();
+    await cam.start('webcam-que-sumiu');
+    expect(cam.state).toBe('ao-vivo');
+    expect(cam.missingId).toBe('webcam-que-sumiu');
+    // Tentou os 3 pedidos com a câmera salva e depois abriu a padrão (primeiro pedido, sem aparelho).
+    expect(calls.length).toBe(4);
+    expect((calls[3].video as MediaTrackConstraints).deviceId).toBeUndefined();
+    // Sem câmera nenhuma: aí sim avisa, oferecendo o celular.
+    stubGum(async () => {
+      throw Object.assign(new Error('x'), { name: 'NotFoundError' });
+    });
+    const none = new CameraManager();
+    await expect(none.start('webcam-que-sumiu')).rejects.toThrow('use o celular como câmera');
+    expect(none.state).toBe('erro');
+  });
+
   it('erro que não é de modo (permissão) não tenta de novo e vira mensagem clara', async () => {
     const { CameraManager } = await import('../src/vision/CameraManager');
     const calls = stubGum(async () => {
@@ -179,6 +203,52 @@ describe('CameraManager: pedido à câmera e quadros medidos', () => {
     await cam.lockExposure(30);
     await cam.unlockExposure();
     expect(store.get('tta.camera.exposicaoTravada')).toBe('1');
+  });
+
+  it('vídeo do celular: entra como câmera, informa o que o celular prometeu e não é parado ao trocar', async () => {
+    const { CameraManager, PHONE_CAMERA_ID } = await import('../src/vision/CameraManager');
+    const caps = { exposureMode: ['manual', 'continuous'], exposureTime: { min: 1, max: 5000, step: 0 } };
+    const track = new FakeTrack({ width: 640, height: 360 }, caps);
+    const cam = new CameraManager();
+    await cam.startExternal(fakeStream(track), () => 'Câmera do celular (traseira)', () => ({ width: 1280, height: 720, frameRate: 60 }));
+    expect(cam.state).toBe('ao-vivo');
+    expect(cam.isExternal).toBe(true);
+    expect(cam.deviceId).toBe(PHONE_CAMERA_ID);
+    expect(cam.label).toBe('Câmera do celular (traseira)');
+    expect(cam.mode).toEqual({ width: 1280, height: 720, frameRate: 60 });
+    // A exposição é do celular: o PC não oferece travar.
+    expect(cam.exposureRange()).toBeNull();
+    expect(cam.exposureMode).toBeNull();
+    // Caiu: mostra o motivo e continua sendo a câmera do celular (para voltar sozinho).
+    cam.failExternal('A conexão com o celular caiu.');
+    expect(cam.state).toBe('erro');
+    expect(cam.error).toBe('A conexão com o celular caiu.');
+    expect(cam.isExternal).toBe(true);
+    // Voltou e depois o jogo largou a câmera: a trilha do celular segue viva (conexão para a próxima partida).
+    await cam.startExternal(fakeStream(track), () => 'Câmera do celular (traseira)', () => null);
+    cam.stop();
+    expect(track.stopped).toBe(false);
+    expect(cam.isExternal).toBe(false);
+  });
+
+  it('a hora dos quadros nunca volta (a hora de captura do vídeo da rede oscila) e nota o vídeo parado', async () => {
+    const { CameraManager } = await import('../src/vision/CameraManager');
+    const cam = new CameraManager();
+    let now = 5000;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    await cam.startExternal(fakeStream(new FakeTrack({ width: 1280, height: 720 })), () => 'Celular', () => null);
+    const times: number[] = [];
+    cam.onFrame((t) => times.push(t));
+    const capture = [4900, 4933, 4920, 4966, 4960, 5000];
+    for (let i = 0; i < capture.length; i++) {
+      now = 5000 + i * 33;
+      video.rvfc!(now, { captureTime: capture[i], presentedFrames: i });
+    }
+    for (let i = 1; i < times.length; i++) expect(times[i]).toBeGreaterThan(times[i - 1]);
+    expect(cam.frameAgeMs).toBe(0);
+    now += 2000;
+    expect(cam.frameAgeMs).toBe(2000);
+    vi.restoreAllMocks();
   });
 
   it('sem controle de exposição: não oferece travar', async () => {

@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { CameraManager } from './CameraManager';
+import { CameraManager, PHONE_CAMERA_ID, type CameraMode } from './CameraManager';
 import { HumanTrackingEngine, type BodyState } from './HumanTrackingEngine';
 import { PaddleTrackingEngine, type PaddleState } from './PaddleTrackingEngine';
 import { MotionAnalysisEngine, type StrokeEvent } from './MotionAnalysisEngine';
@@ -25,8 +25,55 @@ interface Grabbed {
   crop: FrameRequest['crop'];
 }
 
+/** Vídeo da câmera do celular, pronto para usar (o aplicativo faz o pareamento pelo QR code). */
+export interface PhoneVideo {
+  stream: MediaStream;
+  /** Nome para mostrar (o celular informa a câmera dele logo depois de conectar). */
+  label: () => string;
+  mode: () => CameraMode | null;
+}
+
+/** Quem conecta a câmera do celular: mostra o QR code e resolve quando o vídeo chega. */
+export interface PhoneSource {
+  connect(): Promise<PhoneVideo>;
+}
+
 /** Lado (px) do recorte ampliado em volta do punho que vai para o MediaPipe Hands. */
 const CROP_PX = 320;
+
+/**
+ * Como o quadro sai do vídeo para a análise: 'direto' (createImageBitmap do
+ * vídeo, o normal) ou 'canvas' (desenha o vídeo num canvas, o mesmo caminho da
+ * imagem que aparece na tela, e copia dele). Algumas câmeras virtuais (apps
+ * de webcam do celular) entregam quadros que a cópia direta lê escuros ou
+ * pretos, enquanto a imagem na tela fica perfeita.
+ */
+export type GrabMode = 'direto' | 'canvas';
+
+/** Brilho médio (0-255) abaixo do qual vale testar o outro jeito de copiar o quadro. */
+export const GRAB_DARK = 45;
+/** Câmeras que só funcionam copiando pelo canvas (lembrado no navegador, pelo nome da câmera). */
+const GRAB_KEY = 'tta.camera.copia';
+
+function rememberedGrab(label: string): GrabMode | null {
+  try {
+    const m = JSON.parse(localStorage.getItem(GRAB_KEY) ?? '{}') as Record<string, GrabMode>;
+    return m[label] === 'canvas' || m[label] === 'direto' ? m[label] : null;
+  } catch {
+    return null;
+  }
+}
+
+function rememberGrab(label: string, mode: GrabMode): void {
+  try {
+    const m = JSON.parse(localStorage.getItem(GRAB_KEY) ?? '{}') as Record<string, GrabMode>;
+    if (mode === 'direto') delete m[label];
+    else m[label] = mode;
+    localStorage.setItem(GRAB_KEY, JSON.stringify(m));
+  } catch {
+    /* sem armazenamento: testa de novo na próxima vez */
+  }
+}
 
 /**
  * Junta câmera, worker de visão e os motores de rastreamento. Cada quadro da
@@ -69,6 +116,19 @@ export class VisionSystem {
   private lastLuma: { t: number; mean: number } | null = null;
   readonly listeners = new Set<(s: TrackState) => void>();
   lastError: string | null = null;
+  /** Câmera do celular (o aplicativo liga; sem ela, escolher o celular dá erro claro). */
+  phone: PhoneSource | null = null;
+  /** Jeito de copiar os quadros para a análise (troca sozinho se a cópia direta enxergar a imagem escura). */
+  grabMode: GrabMode = 'direto';
+  /** Último teste dos dois jeitos de copiar: brilho que a análise recebeu em cada um. */
+  grabTest: { direto: number | null; canvas: number | null; kept: GrabMode } | null = null;
+  private grabCanvas: { full: HTMLCanvasElement; crop: HTMLCanvasElement } | null = null;
+  private grabTesting = false;
+  private grabNextAt = 0;
+  private cameraSince = 0;
+  private grabToken = 0;
+  /** `?copia=canvas` ou `?copia=direto` na URL: jeito fixo, sem teste automático. */
+  private grabForced = false;
 
   constructor() {
     const p = loadProfile();
@@ -203,18 +263,58 @@ export class VisionSystem {
   }
 
   async start(deviceId = ''): Promise<void> {
-    await this.initWorker();
-    if (this.camera.state !== 'ao-vivo' || (deviceId && this.camera.deviceId !== deviceId)) {
-      await this.camera.start(deviceId);
-      this.keep30.reset();
+    if (deviceId === PHONE_CAMERA_ID) {
+      // O QR code aparece enquanto os modelos de visão carregam.
+      const ready = this.initWorker();
+      ready.catch(() => undefined);
+      if (!(this.camera.isExternal && this.camera.state === 'ao-vivo')) {
+        if (!this.phone) throw new Error('A câmera do celular não está disponível nesta tela.');
+        const v = await this.phone.connect();
+        await this.camera.startExternal(v.stream, v.label, v.mode);
+        this.keep30.reset();
+        this.resetGrab();
+      }
+      await ready;
+    } else {
+      await this.initWorker();
+      if (this.camera.state !== 'ao-vivo' || this.camera.isExternal || (deviceId && this.camera.deviceId !== deviceId)) {
+        await this.camera.start(deviceId);
+        this.keep30.reset();
+        this.resetGrab();
+      }
     }
     this.camera.onFrame((t) => void this.pump(t));
+  }
+
+  /** O celular reconectou (ou trocou de câmera): passa a analisar o vídeo novo sem parar a partida. */
+  async attachPhone(v: PhoneVideo): Promise<void> {
+    if (!this.camera.isExternal) return;
+    this.dropHeld();
+    this.busy = false;
+    this.lastSentT = -Infinity;
+    await this.camera.startExternal(v.stream, v.label, v.mode);
+    this.keep30.reset();
+    this.resetGrab();
+  }
+
+  /** Câmera nova: copia do jeito que funcionou com ela antes (ou direto) e testa de novo nos primeiros segundos. */
+  private resetGrab(): void {
+    const forced = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('copia') : null;
+    this.grabForced = forced === 'canvas' || forced === 'direto';
+    this.grabMode = this.grabForced ? (forced as GrabMode) : (rememberedGrab(this.camera.label) ?? 'direto');
+    this.grabTest = null;
+    this.grabTesting = false;
+    this.grabToken++;
+    this.grabNextAt = 0;
+    this.cameraSince = performance.now() / 1000;
   }
 
   stop(): void {
     this.camera.onFrame(null);
     this.camera.stop();
     this.keep30.reset();
+    this.grabTesting = false;
+    this.grabToken++;
     this.dropHeld();
     this.lastSentT = -Infinity;
     this.busy = false;
@@ -369,6 +469,24 @@ export class VisionSystem {
     const h = Math.round((w * vh) / vw);
     const rect = this.cropRect(vh / vw, performance.now());
     try {
+      if (this.grabMode === 'canvas') {
+        // Desenha o vídeo num canvas (como a imagem da tela) e copia do canvas.
+        const g = (this.grabCanvas ??= { full: document.createElement('canvas'), crop: document.createElement('canvas') });
+        if (g.full.width !== w || g.full.height !== h) {
+          g.full.width = w;
+          g.full.height = h;
+        }
+        g.full.getContext('2d')!.drawImage(v, 0, 0, w, h);
+        const full = createImageBitmap(g.full);
+        let part: Promise<ImageBitmap | null> = Promise.resolve(null);
+        if (rect) {
+          if (g.crop.width !== CROP_PX) g.crop.width = g.crop.height = CROP_PX;
+          g.crop.getContext('2d')!.drawImage(v, rect[0] * vw, rect[1] * vh, (rect[2] - rect[0]) * vw, (rect[3] - rect[1]) * vh, 0, 0, CROP_PX, CROP_PX);
+          part = createImageBitmap(g.crop).catch(() => null);
+        }
+        const [b, c] = await Promise.all([full, part]);
+        return { t, bitmap: b, crop: c && rect ? { bitmap: c, rect } : null };
+      }
       // Os dois começam na mesma tarefa: o mesmo quadro do vídeo vai para a imagem inteira e para o recorte.
       const full = createImageBitmap(v, { resizeWidth: w, resizeHeight: h, resizeQuality: 'low' });
       const part = rect
@@ -450,6 +568,53 @@ export class VisionSystem {
     }
     for (const l of this.listeners) l(this.latest);
     this.tickKeep30(now / 1000);
+    this.tickGrab(now / 1000);
+  }
+
+  /** Brilho (0-255) do próximo quadro analisado, ou null se não vier em 2 s. */
+  private async analysisLuma(): Promise<number | null> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const r = await Promise.race([this.request({ luma: true }), new Promise<null>((res) => (timer = setTimeout(() => res(null), 2000)))]);
+    clearTimeout(timer);
+    return r?.luma ? r.luma.mean : null;
+  }
+
+  /**
+   * Confere se a análise está enxergando a imagem: se o quadro analisado vier
+   * escuro, testa o outro jeito de copiar o quadro e fica com ele só se a
+   * análise passar a enxergar a imagem bem mais clara (senão a imagem é escura
+   * mesmo, e o aviso de luz continua valendo). A cada 2 s nos primeiros 20 s
+   * da câmera, depois a cada 15 s; sem melhora, só testa de novo em 30 s.
+   */
+  private tickGrab(now: number): void {
+    if (this.grabForced || this.grabTesting || this.camera.state !== 'ao-vivo' || this.workerState !== 'pronto' || now < this.grabNextAt) return;
+    this.grabNextAt = now + (now - this.cameraSince < 20 ? 2 : 15);
+    void this.checkGrab();
+  }
+
+  async checkGrab(): Promise<void> {
+    if (this.grabTesting) return;
+    this.grabTesting = true;
+    const token = this.grabToken;
+    try {
+      const before = await this.analysisLuma();
+      if (token !== this.grabToken || before === null || before >= GRAB_DARK) return;
+      const was = this.grabMode;
+      const other: GrabMode = was === 'direto' ? 'canvas' : 'direto';
+      this.grabMode = other;
+      await new Promise((r) => setTimeout(r, 300));
+      const a = await this.analysisLuma();
+      const b = await this.analysisLuma();
+      if (token !== this.grabToken) return;
+      const after = Math.max(a ?? 0, b ?? 0);
+      const better = after >= Math.max(GRAB_DARK, before * 2 + 10);
+      this.grabMode = better ? other : was;
+      this.grabTest = { [was]: before, [other]: after, kept: this.grabMode } as { direto: number | null; canvas: number | null; kept: GrabMode };
+      if (better) rememberGrab(this.camera.label, this.grabMode);
+      else this.grabNextAt = performance.now() / 1000 + 30;
+    } finally {
+      if (token === this.grabToken) this.grabTesting = false;
+    }
   }
 
   /** Confere a opção "Manter 30 quadros" a cada meio segundo (e pede uma medida de brilho quando ela precisa). */

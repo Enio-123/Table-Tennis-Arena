@@ -291,3 +291,62 @@ select.text-input option { background: #07101f; color: #fff; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
 }
+
+/* ---------- Câmera do celular: QR code no PC ---------- */
+.pair-overlay { position: fixed; inset: 0; z-index: 60; background: rgba(0, 2, 8, 0.88); display: flex; align-items: center; justify-content: center; padding: 24px; overflow-y: auto; animation: fadeUp 0.3s ease both; }
+.pair-panel { display: flex; gap: clamp(22px, 3vw, 40px); align-items: flex-start; max-width: 940px; width: 100%; margin: auto; background: var(--panel-solid); box-shadow: inset 0 0 0 1px var(--line-strong), 0 20px 60px rgba(0, 0, 0, 0.6); padding: clamp(20px, 3vw, 34px); }
+.pair-qr { flex: none; width: clamp(200px, 26vw, 290px); }
+.pair-qr svg { display: block; width: 100%; height: auto; }
+.pair-code { margin-top: 12px; text-align: center; font-size: 13px; font-weight: 600; letter-spacing: 0.16em; text-transform: uppercase; color: var(--muted); }
+.pair-code b { color: #fff; font-size: 22px; letter-spacing: 0.3em; margin-left: 6px; }
+.pair-body { flex: 1; min-width: 0; }
+.pair-body h2 { font-size: clamp(34px, 4vw, 52px); line-height: 0.95; margin-bottom: 12px; }
+.pair-lead { font-size: 16px; line-height: 1.5; color: #d0dbf2; margin-bottom: 14px; }
+.pair-steps { list-style: none; display: flex; flex-direction: column; gap: 9px; margin-bottom: 16px; }
+.pair-steps li { display: flex; gap: 12px; align-items: baseline; font-size: 15px; line-height: 1.45; color: #c6d3ec; }
+.pair-steps b { flex: none; width: 24px; height: 24px; display: inline-flex; align-items: center; justify-content: center; font-size: 13px; font-weight: 800; color: #fff; background: var(--blue-deep); box-shadow: inset 0 0 0 1px var(--line-strong); transform: skewX(var(--skew)); }
+.pair-status { display: flex; align-items: center; gap: 10px; font-size: 16px; font-weight: 700; line-height: 1.4; margin-bottom: 16px; color: var(--blue-light); }
+.pair-status.bad { color: var(--bad); }
+.pair-actions { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 14px; }
+.pair-link { font-size: 13px; color: var(--muted); word-break: break-all; user-select: all; margin-bottom: 8px; }
+.pair-note { font-size: 13px; color: var(--dim); line-height: 1.45; }
+
+/* Câmera em uso na calibração, com a troca webcam / celular */
+.calib .cam-bar { position: absolute; right: clamp(16px, 3vw, 40px); top: calc(clamp(110px, 18vh, 170px) + min(46vw, 720px) * 0.5625 + 10px); width: min(46vw, 720px); display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+.calib .cam-name { font-size: 14px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.mini-btn { all: unset; cursor: pointer; flex: none; display: inline-flex; align-items: center; height: 32px; padding: 0 14px; transform: skewX(var(--skew)); background: rgba(8, 16, 34, 0.86); box-shadow: inset 0 0 0 1px var(--line-strong); font-weight: 700; font-size: 12px; letter-spacing: 0.12em; text-transform: uppercase; color: #cfe2ff; transition: background .15s, color .15s; }
+.mini-btn > * { transform: skewX(var(--unskew)); }
+.mini-btn:hover, .mini-btn:focus-visible { background: #12357f; color: #fff; }
+
+/* ---------- Página do celular (câmera pelo QR code) ---------- */
+html.phone-page, html.phone-page body { height: auto; min-height: 100%; overflow: auto; }
+html.phone-page #arena { display: none; }
+html.phone-page #ui { position: static; pointer-events: auto; }
+.ph-page { max-width: 560px; margin: 0 auto; padding: 22px 18px 40px; display: flex; flex-direction: column; gap: 14px; }
+.ph-head { display: flex; flex-direction: column; gap: 6px; }
+.ph-brand { font-size: 12px; font-weight: 700; letter-spacing: 0.24em; text-transform: uppercase; color: var(--blue-light); opacity: 0.85; }
+.ph-head h1 { font-size: 40px; line-height: 0.95; }
+.ph-code { font-size: 13px; font-weight: 600; letter-spacing: 0.16em; text-transform: uppercase; color: var(--muted); }
+.ph-code b { color: #fff; font-size: 18px; letter-spacing: 0.28em; margin-left: 4px; }
+.ph-frame { position: relative; width: 100%; aspect-ratio: 16 / 9; background: #02050c; box-shadow: inset 0 0 0 1px var(--line-strong); overflow: hidden; }
+.ph-video { width: 100%; height: 100%; object-fit: contain; display: block; }
+.ph-video.mirror { transform: scaleX(-1); }
+.ph-placeholder { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 14px; color: var(--dim); text-align: center; padding: 0 20px; }
+.ph-status { display: flex; align-items: flex-start; gap: 10px; font-size: 16px; font-weight: 700; line-height: 1.4; color: #d0dbf2; }
+.ph-status .dot { margin-top: 6px; }
+.ph-status.ok { color: var(--ok); }
+.ph-status.warn { color: var(--warn); }
+.ph-status.bad { color: var(--bad); }
+.ph-stats { font-size: 14px; color: var(--muted); min-height: 1.4em; margin-top: -6px; }
+.ph-page .btn-main.ph-start { width: 100%; justify-content: center; margin: 0; }
+.ph-controls { display: flex; gap: 12px; flex-wrap: wrap; }
+.ph-controls .btn { flex: 1; justify-content: center; padding: 0 14px; font-size: 16px; letter-spacing: 0.04em; white-space: nowrap; }
+.ph-rotate { font-size: 14px; line-height: 1.45; color: var(--warn); }
+.ph-tips ul { list-style: none; display: flex; flex-direction: column; gap: 8px; }
+.ph-tips li { font-size: 14px; line-height: 1.45; color: #c6d3ec; padding-left: 14px; position: relative; }
+.ph-tips li::before { content: ''; position: absolute; left: 0; top: 0.62em; width: 6px; height: 2px; background: var(--cyan); }
+
+@media (max-width: 760px) {
+  .pair-panel { flex-direction: column; align-items: center; }
+  .calib .cam-bar { position: relative; right: auto; top: auto; width: 100%; margin-bottom: 12px; }
+}

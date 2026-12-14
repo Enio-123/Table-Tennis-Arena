@@ -33,7 +33,18 @@ export interface TrackingSource {
    * fps = quadros que chegam à página; sourceFps = quadros que a câmera entrega
    * ao navegador; mode = o que ela promete (modo combinado).
    */
-  camera: { state: string; video: HTMLVideoElement | null; error?: string | null; fps?: number; sourceFps?: number; mode?: { frameRate: number } | null };
+  camera: {
+    state: string;
+    video: HTMLVideoElement | null;
+    error?: string | null;
+    fps?: number;
+    sourceFps?: number;
+    mode?: { frameRate: number } | null;
+    /** Vídeo da câmera do celular (pela rede). */
+    isExternal?: boolean;
+    /** Há quanto tempo não chega quadro novo (ms). */
+    frameAgeMs?: number;
+  };
   /** Opção "Manter 30 quadros com pouca luz" (o VisionSystem tem; os testes podem omitir). */
   keep30?: { state: Keep30State };
   workerState: string;
@@ -759,6 +770,7 @@ export class CameraDriver implements PaddleDriver {
       analyzed: s.processedFps,
       latencyMs: s.latencyMs,
       keep30: s.keep30?.state,
+      phone: !!s.camera.isExternal,
     };
   }
 
@@ -773,9 +785,14 @@ export class CameraDriver implements PaddleDriver {
     const bodySt: TrackingStatus['body'] = body?.present ? (body.confidence >= 0.6 ? 'ok' : 'warn') : 'bad';
     const paddleSt: TrackingStatus['paddle'] = ps?.present ? (ps.confidence >= 0.6 ? 'ok' : ps.confidence >= MIN_CONTACT_CONFIDENCE ? 'warn' : 'bad') : 'bad';
     let message: string | null = null;
+    const phone = !!s.camera.isExternal;
     if (this.failure) message = `Câmera indisponível: ${this.failure}`;
     else if (s.workerState === 'erro') message = s.workerError ?? 'A visão computacional falhou.';
-    else if (!live) message = 'Abrindo a câmera...';
+    // Câmera com erro (desconectada, celular caiu): mostra o motivo, nunca "abrindo".
+    else if (s.camera.state === 'erro') message = s.camera.error ?? (phone ? 'O vídeo do celular parou.' : 'A câmera parou.');
+    else if (!live) message = phone ? 'Ligando o vídeo do celular...' : 'Abrindo a câmera...';
+    else if ((s.camera.frameAgeMs ?? 0) > 1500)
+      message = phone ? 'O celular parou de mandar imagem: deixe a página do jogo aberta no celular, com a tela ligada' : 'A câmera parou de mandar imagem: veja se o cabo continua ligado ou se outro programa pegou a câmera';
     else if (s.workerState !== 'pronto') message = 'Carregando a visão computacional...';
     else if (!s.latest) message = 'Aguardando a primeira imagem analisada...';
     else if (!body?.present) message = 'Você saiu da imagem: fique inteiro na frente da câmera';

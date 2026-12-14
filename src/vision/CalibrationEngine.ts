@@ -81,7 +81,15 @@ export interface CameraInfo {
   modeFps?: number;
   /** Estado da opção "Manter 30 quadros com pouca luz". */
   keep30?: Keep30State;
+  /** Vídeo da câmera do celular (pela rede): a exposição é dele e os quadros podem se perder no Wi-Fi. */
+  phone?: boolean;
+  /** Como os quadros vão para a análise: 'direto' ou 'canvas' (câmera que a cópia direta enxerga escura). */
+  grab?: string;
 }
+
+/** Passo da câmera quando o vídeo vem do celular (no lugar da dica da webcam). */
+export const PHONE_CAMERA_INSTR =
+  'Deite o celular de lado, firme, a uns 2 m de você, na altura da cintura ou do peito. Vamos medir a resolução e os quadros que chegam pelo Wi-Fi.';
 
 /** Medidas extras que um passo pede ao worker. */
 export type CalibrationWants = Pick<FrameRequest, 'luma' | 'sample' | 'coverage' | 'hist'>;
@@ -328,7 +336,8 @@ export class CalibrationEngine {
           ['Atraso da análise', cam.latencyMs ? `${cam.latencyMs.toFixed(0)} ms` : '—'],
           ['Processamento', cam.delegate === 'GPU' ? 'Placa de vídeo' : cam.delegate === 'CPU' ? 'Processador' : '—'],
           ['Modelo do corpo', cam.poseModel === 'full' ? 'preciso' : cam.poseModel === 'lite' ? 'leve (computador mais lento)' : '—'],
-          ['Exposição', keep30Text(cam.keep30)],
+          ['Exposição', cam.phone ? 'no celular' : keep30Text(cam.keep30)],
+          ['Cópia dos quadros', cam.grab === 'canvas' ? 'pelo canvas (a direta via a imagem escura)' : 'direta'],
         ];
         if (elapsed < 2.5 || !cam.fps) return { status: 'medindo', message: 'Medindo a câmera...', measures, progress: Math.min(1, elapsed / 2.5) };
         const small = Math.min(cam.width, cam.height) < 360;
@@ -338,7 +347,7 @@ export class CalibrationEngine {
         }
         const n = Math.round(cam.processedFps);
         // Onde os quadros se perdem: na câmera (luz ou modo) ou na análise.
-        const rates = { source: src, mode: cam.modeFps ?? 0, page: cam.fps, analyzed: cam.processedFps, latencyMs: cam.latencyMs, keep30: cam.keep30 };
+        const rates = { source: src, mode: cam.modeFps ?? 0, page: cam.fps, analyzed: cam.processedFps, latencyMs: cam.latencyMs, keep30: cam.keep30, phone: cam.phone };
         const issue = rateIssue(rates);
         const why = issue === 'escuro' || issue === 'modo' || issue === 'pagina' ? `${rateMessage(rates)}.` : null;
         if (cam.processedFps >= 12) {
@@ -352,6 +361,11 @@ export class CalibrationEngine {
         if (r?.luma) {
           a.vals.push(r.luma.mean);
           a.vals2.push(r.luma.std);
+          // Só as últimas medidas: se o jogo trocar o jeito de copiar os quadros (câmera virtual), a luz é medida de novo.
+          if (a.vals.length > 12) {
+            a.vals.shift();
+            a.vals2.shift();
+          }
         }
         const mean = median(a.vals), std = median(a.vals2);
         const measures: [string, string][] = [

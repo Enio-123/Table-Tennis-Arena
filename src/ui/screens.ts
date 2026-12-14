@@ -1,4 +1,5 @@
 import { h, silver, fmtDate, fmtDuration } from './dom';
+import { PHONE_CAMERA_ID } from '../vision/CameraManager';
 import type { Settings, ControlMode, AssistLevel, CameraMode } from '../app/Settings';
 import type { MatchRecord } from '../analysis/History';
 import type { MatchReport, MetricSource } from '../analysis/PerformanceAnalyzer';
@@ -506,7 +507,11 @@ export function settingsScreen(
   const camSel = h('select', { class: 'text-input', 'aria-label': 'Câmera' });
   camSel.append(h('option', { value: '' }, 'Câmera padrão do sistema'));
   for (const c of cameras) camSel.append(h('option', { value: c.id, selected: c.id === s.cameraId }, c.label || 'Câmera sem nome'));
+  camSel.append(h('option', { value: PHONE_CAMERA_ID, selected: s.cameraId === PHONE_CAMERA_ID }, 'Celular (QR code, pelo Wi-Fi)'));
   camSel.addEventListener('change', () => set('cameraId', camSel.value));
+  const camNote =
+    (cameras.length ? '' : 'A lista de webcams aparece depois que o navegador permite o uso da câmera (na calibração). ') +
+    'Celular: o jogo mostra um QR code; abra no celular, no mesmo Wi-Fi do PC, e o vídeo vai direto para o PC. Calibre de novo ao trocar de câmera.';
   const name = h('input', { class: 'text-input', value: s.playerName, maxlength: 16, 'aria-label': 'Seu nome' });
   name.addEventListener('change', () => set('playerName', name.value.trim().slice(0, 16) || 'Jogador'));
   const body = h(
@@ -518,7 +523,7 @@ export function settingsScreen(
     group('Campo de visão', slider('fov', 50, 80, 1, (v) => `${v}°`)),
     group('Controle padrão', seg([{ value: 'camera' as const, label: 'Câmera + raquete' }, { value: 'mouse' as const, label: 'Mouse' }], s.control, (v) => set('control', v))),
     group('Mão dominante', seg([{ value: 'destro' as const, label: 'Destro' }, { value: 'canhoto' as const, label: 'Canhoto' }], s.handedness, (v) => set('handedness', v))),
-    group('Câmera', camSel, cameras.length ? undefined : 'A lista de câmeras aparece depois que o navegador permite o uso da câmera (na calibração).'),
+    group('Câmera', camSel, camNote),
     group('Prévia da câmera na partida', seg([{ value: true, label: 'Mostrar' } as { value: boolean; label: string }, { value: false, label: 'Esconder' }].map((o) => ({ value: o.value ? 1 : 0, label: o.label })), s.cameraPreview ? 1 : 0, (v) => set('cameraPreview', v === 1))),
     cameraModeGroup(s.cameraMode, (v) => set('cameraMode', v), CAMERA_MODE_NOTE),
     group(
@@ -558,7 +563,7 @@ export function creditsScreen(onBack: () => void): HTMLElement {
       h('p', {}, 'Fonte dos assets: static.makehumancommunity.org/assets/assetpacks'),
     ),
     h('div', { class: 'card' }, h('h4', {}, 'Raquete'), h('p', {}, 'Modelada do zero no Blender por script (lâmina 15 x 15,8 cm, cabo anatômico).')),
-    h('div', { class: 'card' }, h('h4', {}, 'Tecnologia'), h('p', {}, 'Three.js (MIT), MediaPipe Tasks Vision (Apache 2.0), fonte Saira Semi Condensed (SIL Open Font License), Vite e TypeScript.')),
+    h('div', { class: 'card' }, h('h4', {}, 'Tecnologia'), h('p', {}, 'Three.js (MIT), MediaPipe Tasks Vision (Apache 2.0), qrcode-generator por Kazuhiko Arase (MIT), fonte Saira Semi Condensed (SIL Open Font License), Vite e TypeScript.')),
   );
   return subScreen('Créditos', onBack, body);
 }

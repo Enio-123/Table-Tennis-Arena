@@ -5,6 +5,9 @@
  */
 export type CameraState = 'parada' | 'iniciando' | 'ao-vivo' | 'erro';
 
+/** Id da câmera do celular (pelo QR code), no lugar do deviceId de uma webcam. */
+export const PHONE_CAMERA_ID = 'celular';
+
 export interface CameraDevice {
   id: string;
   label: string;
@@ -72,7 +75,7 @@ export function describeCameraError(err: unknown): string {
       return 'O navegador bloqueou a câmera. Clique no ícone de câmera na barra de endereço, permita o acesso e tente de novo.';
     case 'NotFoundError':
     case 'OverconstrainedError':
-      return 'Nenhuma câmera compatível foi encontrada. Conecte uma webcam e tente de novo.';
+      return 'Nenhuma câmera foi encontrada neste PC. Conecte uma webcam ou use o celular como câmera (QR code).';
     case 'NotReadableError':
     case 'AbortError':
       return 'A câmera está sendo usada por outro programa (Discord, OBS, outra aba). Feche o outro programa e tente de novo.';
@@ -96,6 +99,16 @@ export class CameraManager {
   private constraints: MediaTrackConstraints = {};
   /** O jogo travou a exposição nesta abertura da câmera. */
   exposureLocked = false;
+  /**
+   * A câmera pedida (a salva na calibração ou nas Configurações) não estava
+   * ligada e o jogo abriu a padrão do sistema: o id que faltou, para avisar.
+   */
+  missingId: string | null = null;
+  /** Vídeo que chega de fora (câmera do celular pela rede), com o que o celular informa dele. */
+  private external: { label: () => string; mode: () => CameraMode | null } | null = null;
+  /** Hora (performance.now) do último quadro novo, para notar quando o vídeo para de chegar. */
+  private lastFrameAt = 0;
+  private lastPushT = -Infinity;
 
   constructor() {
     this.video = document.createElement('video');
@@ -132,8 +145,20 @@ export class CameraManager {
     return dt >= 0.4 ? (p[p.length - 1].n - p[0].n) / dt : this.fps;
   }
 
+  /** O vídeo vem do celular (pela rede), não de uma webcam ligada ao PC. */
+  get isExternal(): boolean {
+    return this.external !== null;
+  }
+
+  /** Há quanto tempo (ms) não chega quadro novo (0 se a câmera não está ao vivo). */
+  get frameAgeMs(): number {
+    if (this.state !== 'ao-vivo' || !this.lastFrameAt) return 0;
+    return performance.now() - this.lastFrameAt;
+  }
+
   /** Modo que o navegador combinou com a câmera (o que ela promete). */
   get mode(): CameraMode | null {
+    if (this.external) return this.external.mode();
     const s = this.stream?.getVideoTracks()[0]?.getSettings?.();
     if (!s) return null;
     return { width: s.width ?? this.width, height: s.height ?? this.height, frameRate: s.frameRate ?? 0 };
@@ -141,6 +166,7 @@ export class CameraManager {
 
   /** Modo de exposição atual que a câmera informa ('continuous' = automática, 'manual'), ou null. */
   get exposureMode(): string | null {
+    if (this.external) return null;
     const s = this.stream?.getVideoTracks()[0]?.getSettings?.() as (MediaTrackSettings & { exposureMode?: string }) | undefined;
     return s?.exposureMode ?? null;
   }
@@ -153,6 +179,8 @@ export class CameraManager {
 
   /** Faixa da exposição manual, se a câmera deixa o navegador controlar; senão null. */
   exposureRange(): ExposureRange | null {
+    // A exposição do celular é dele: o PC não mexe.
+    if (this.external) return null;
     const track = this.stream?.getVideoTracks()[0];
     const caps = track?.getCapabilities?.() as (MediaTrackCapabilities & { exposureMode?: string[]; exposureTime?: { min?: number; max?: number; step?: number } }) | undefined;
     const r = caps?.exposureTime;
@@ -201,10 +229,12 @@ export class CameraManager {
   }
 
   get deviceId(): string {
+    if (this.external) return PHONE_CAMERA_ID;
     return this.stream?.getVideoTracks()[0]?.getSettings().deviceId ?? '';
   }
 
   get label(): string {
+    if (this.external) return this.external.label();
     return this.stream?.getVideoTracks()[0]?.label ?? '';
   }
 
@@ -214,27 +244,42 @@ export class CameraManager {
     return all.filter((d) => d.kind === 'videoinput').map((d, i) => ({ id: d.deviceId, label: d.label || `Câmera ${i + 1}` }));
   }
 
+  /** Abre a câmera pelos pedidos, do melhor para o mais simples. */
+  private async open(deviceId: string): Promise<void> {
+    for (let i = 0; i < CAMERA_REQUESTS.length; i++) {
+      const c: MediaTrackConstraints = { ...CAMERA_REQUESTS[i] };
+      if (deviceId) c.deviceId = { exact: deviceId };
+      try {
+        this.stream = await navigator.mediaDevices.getUserMedia({ video: Object.keys(c).length ? c : true, audio: false });
+        this.constraints = c;
+        return;
+      } catch (err) {
+        // Só tenta o próximo pedido se a câmera não tiver modo para este.
+        if ((err as { name?: string }).name !== 'OverconstrainedError' || i === CAMERA_REQUESTS.length - 1) throw err;
+      }
+    }
+  }
+
   async start(deviceId = ''): Promise<void> {
     this.stop();
     this.state = 'iniciando';
     this.error = null;
+    this.missingId = null;
     if (!navigator.mediaDevices?.getUserMedia) {
       this.state = 'erro';
       this.error = 'Este navegador não permite usar a câmera. Use o Chrome, o Edge ou o Firefox atualizados.';
       throw new Error(this.error);
     }
     try {
-      for (let i = 0; i < CAMERA_REQUESTS.length; i++) {
-        const c: MediaTrackConstraints = { ...CAMERA_REQUESTS[i] };
-        if (deviceId) c.deviceId = { exact: deviceId };
-        try {
-          this.stream = await navigator.mediaDevices.getUserMedia({ video: Object.keys(c).length ? c : true, audio: false });
-          this.constraints = c;
-          break;
-        } catch (err) {
-          // Só tenta o próximo pedido se a câmera não tiver modo para este.
-          if ((err as { name?: string }).name !== 'OverconstrainedError' || i === CAMERA_REQUESTS.length - 1) throw err;
-        }
+      try {
+        await this.open(deviceId);
+      } catch (err) {
+        // A câmera salva não está ligada (webcam desconectada, câmera do app do celular desligada):
+        // abre a padrão do sistema em vez de dizer que não existe câmera nenhuma.
+        const name = (err as { name?: string }).name;
+        if (!deviceId || (name !== 'OverconstrainedError' && name !== 'NotFoundError')) throw err;
+        await this.open('');
+        this.missingId = deviceId;
       }
       if (!this.stream) throw new Error('Nenhuma câmera respondeu.');
       // A página fechou da última vez com a exposição travada pelo jogo: destrava (sem mexer no que outro programa ajustou).
@@ -263,6 +308,48 @@ export class CameraManager {
     }
   }
 
+  /**
+   * Usa um vídeo que chega de fora (a câmera do celular pela rede) como se
+   * fosse a webcam. `mode` informa o que a câmera do celular prometeu (o vídeo
+   * da rede não traz isso). As trilhas não são paradas ao trocar: são do
+   * celular, e a conexão continua para a próxima partida.
+   */
+  async startExternal(stream: MediaStream, label: () => string, mode: () => CameraMode | null): Promise<void> {
+    this.stop();
+    this.state = 'iniciando';
+    this.error = null;
+    this.missingId = null;
+    this.external = { label, mode };
+    this.stream = stream;
+    this.constraints = {};
+    try {
+      this.video.srcObject = stream;
+      await this.video.play();
+      if (!this.video.videoWidth) await new Promise((r) => this.video.addEventListener('loadedmetadata', () => r(null), { once: true }));
+      if (this.stream !== stream) return;
+      this.state = 'ao-vivo';
+      this.watchFrames();
+    } catch (err) {
+      if (this.stream !== stream) return;
+      this.state = 'erro';
+      this.error = 'Não deu para mostrar o vídeo do celular: ' + String((err as Error)?.message ?? err);
+      this.stream = null;
+      this.video.srcObject = null;
+      throw new Error(this.error);
+    }
+  }
+
+  /** O vídeo do celular caiu: mostra o motivo (continua como câmera do celular, para voltar sozinho quando ele reconectar). */
+  failExternal(message: string): void {
+    if (!this.external) return;
+    cancelAnimationFrame(this.rafId);
+    this.state = 'erro';
+    this.error = message;
+    this.stream = null;
+    this.video.srcObject = null;
+    this.resetRates();
+  }
+
   /** Chama `cb` a cada quadro novo da câmera (requestVideoFrameCallback quando existe). */
   onFrame(cb: ((t: number) => void) | null): void {
     this.frameCb = cb;
@@ -270,7 +357,13 @@ export class CameraManager {
 
   private watchFrames(): void {
     const v = this.video as HTMLVideoElement & { requestVideoFrameCallback?: (cb: (now: number, meta: { captureTime?: number; presentationTime?: number; presentedFrames?: number }) => void) => number };
+    this.lastPushT = -Infinity;
+    this.lastFrameAt = performance.now();
     const push = (t: number) => {
+      // Nunca volta no tempo (a hora de captura do vídeo da rede é estimada e pode oscilar).
+      if (t <= this.lastPushT) t = this.lastPushT + 0.01;
+      this.lastPushT = t;
+      this.lastFrameAt = performance.now();
       this.frameTimes.push(t);
       while (this.frameTimes.length > 2 && t - this.frameTimes[0] > 2000) this.frameTimes.shift();
       this.frameCb?.(t);
@@ -303,7 +396,10 @@ export class CameraManager {
   stop(): void {
     cancelAnimationFrame(this.rafId);
     const stream = this.stream;
-    if (stream && this.exposureLocked) {
+    if (this.external) {
+      // Vídeo do celular: só solta (a conexão continua para a próxima vez).
+      this.external = null;
+    } else if (stream && this.exposureLocked) {
       // Devolve a exposição automática antes de soltar a câmera (outros programas a recebem como estava).
       const track = stream.getVideoTracks()[0];
       const c = this.constraints;

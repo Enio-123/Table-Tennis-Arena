@@ -7,7 +7,7 @@ Simulador de tênis de mesa 3D no navegador, em primeira pessoa, controlado pela
 ## O que precisa
 
 - Computador com Chrome ou Edge atualizados (WebGL 2 e WebAssembly).
-- Webcam (720p a 30 quadros por segundo é o mínimo recomendado).
+- Webcam (720p a 30 quadros por segundo é o mínimo recomendado) **ou o celular como câmera**, pelo QR code do próprio jogo (veja abaixo).
 - Raquete de verdade. A detecção segue principalmente a sua mão; a cor das borrachas (normalmente vermelha e preta) é uma pista extra e é aprendida na calibração, sem trocar de roupa.
 - Espaço de uns 2 m na frente da câmera e boa luz vindo da frente.
 
@@ -21,6 +21,17 @@ Sem câmera dá para jogar tudo no **mouse** (o toque é assistido e isso aparec
 4. A raquete virtual segue a sua, com o atraso da câmera (~0,1 s): bata um pouquinho antes. A raquete que aparece é a que bate na bola. Raquete translúcida = rastreamento fraco naquele instante, ela não bate.
 5. **Saque:** jogue a bola para cima com a mão livre (ou aperte espaço) e bata na descida.
 6. O canto da tela mostra câmera, corpo e raquete (verde/amarelo/vermelho) e avisa quando o rastreamento falha. O indicador da câmera mostra os quadros que ela entrega de verdade e, quando ela entrega menos do que promete, os dois números ("Câmera 15 de 30 fps": quase sempre pouca luz; a opção **Manter 30 quadros com pouca luz**, ligada por padrão, tenta resolver sozinha travando a exposição e desfaz se não ajudar). A tecla F3 mostra os detalhes (modo da câmera, quadros que chegam, análise). A miniatura da câmera pode ser desligada em Configurações.
+
+### Celular como câmera (1.5)
+
+1. Configurações > **Câmera** > **Celular (QR code, pelo Wi-Fi)**, ou o botão **Usar o celular como câmera** embaixo da imagem na calibração. Sem webcam, a calibração já oferece o celular.
+2. O PC mostra um QR code. Abra no celular (câmera do celular ou leitor de QR): abre a página da câmera, que não baixa o jogo 3D. Toque em **Ligar câmera** e permita a câmera.
+3. O vídeo vai **direto do celular para o PC** pelo Wi-Fi (WebRTC, como o VDO.Ninja). O servidor das salas só apresenta os dois aparelhos; o vídeo não passa por ele. Celular e PC precisam estar no mesmo Wi-Fi.
+4. Deite o celular de lado, firme, a uns 2 m de você, mostrando você da cintura para cima e o espaço da raquete. Câmera de trás e luz na sua frente dão a melhor imagem.
+5. Faça a calibração com o celular (a cor da raquete muda de uma câmera para outra).
+6. O celular continua ligado entre a calibração e as partidas, sem parear de novo. Se a conexão cair, o jogo mostra o motivo e volta sozinho quando o celular reconectar. Escolher uma webcam nas Configurações desliga a câmera do celular (ele recebe o aviso). O celular mostra a resolução e os quadros que está mandando de verdade, e o indicador da partida mostra "Celular N fps".
+
+Apps de webcam do celular (Motorola Smart Connect, "Usar como câmera conectada" do Windows 11, DroidCam) também funcionam: eles aparecem como webcam na lista de câmeras. Se a câmera salva não estiver ligada, o jogo abre a câmera padrão do sistema e avisa na calibração, em vez de dizer que não há câmera.
 
 ### 2D estável (padrão desde a 1.3) ou 3D
 
@@ -56,7 +67,9 @@ A **assistência** (Configurações) é opcional. No 2D ela deixa a devolução 
 ## Parâmetros de teste na URL
 
 - `?visao=cpu`: força a visão computacional no processador (o padrão escolhe sozinho entre placa de vídeo e processador pelo tempo medido).
-- `?sinal=local`: salas só entre abas do mesmo navegador (para testar sem internet).
+- `?sinal=local`: salas e câmera do celular só entre abas do mesmo navegador (para testar sem internet).
+- `?celular=CÓDIGO`: página da câmera do celular (é o endereço que o QR code abre).
+- `?copia=canvas` ou `?copia=direto`: fixa o jeito de copiar os quadros da câmera para a análise. Sem isso o jogo decide sozinho: se a análise enxergar a imagem escura, testa copiar pelo canvas (o mesmo caminho da imagem da tela) e fica com ele se a análise passar a enxergar a imagem. Algumas câmeras virtuais (apps de webcam do celular) precisam disso.
 
 ## Desenvolvimento
 
@@ -77,4 +90,4 @@ Arquitetura e desvios do plano original: [docs/ARQUITETURA.md](docs/ARQUITETURA.
 - Bermuda "elvs male trouser short 1" por **Elvaerwyn**, licença CC-BY 4.0.
 - Tênis "punkduck tennis shoes" por **punkduck**, licença CC-BY 4.0.
 - Fonte Saira Semi Condensed (SIL Open Font License, `public/fonts/OFL.txt`).
-- Three.js (MIT), MediaPipe Tasks Vision (Apache 2.0).
+- Three.js (MIT), MediaPipe Tasks Vision (Apache 2.0), qrcode-generator por Kazuhiko Arase (MIT).

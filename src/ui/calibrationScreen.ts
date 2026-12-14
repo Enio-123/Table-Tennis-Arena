@@ -1,7 +1,8 @@
 import { h, silver } from './dom';
-import { CalibrationEngine, STEPS, type CameraInfo, type StepEval } from '../vision/CalibrationEngine';
+import { CalibrationEngine, PHONE_CAMERA_INSTR, STEPS, type CameraInfo, type StepEval } from '../vision/CalibrationEngine';
 import type { VisionSystem } from '../vision/VisionSystem';
 import { saveProfile } from '../vision/profile';
+import { PHONE_CAMERA_ID } from '../vision/CameraManager';
 import { drawPreview } from './preview';
 
 export interface CalibrationHost {
@@ -22,6 +23,11 @@ export function openCalibration(vision: VisionSystem, host: CalibrationHost): vo
 
   const canvas = h('canvas', { width: 960, height: 540, 'aria-label': 'Imagem da câmera com o rastreamento' });
   const preview = h('div', { class: 'preview' }, canvas);
+  // Qual câmera está em uso, com a troca entre webcam e celular logo abaixo da imagem.
+  const onPhone = () => host.cameraId() === PHONE_CAMERA_ID;
+  const camName = h('span', { class: 'cam-name' });
+  const switchBtn = h('button', { class: 'mini-btn' }, h('span', {}, onPhone() ? 'Usar a webcam' : 'Usar o celular como câmera'));
+  const camBar = h('div', { class: 'cam-bar' }, camName, switchBtn);
   const ctx = canvas.getContext('2d')!;
   const bars = h('div', { class: 'steps', 'aria-hidden': 'true' });
   const title = h('h3', {});
@@ -61,6 +67,19 @@ export function openCalibration(vision: VisionSystem, host: CalibrationHost): vo
   const actions = h('div', { class: 'actions', style: 'flex-wrap:wrap' }, nextBtn, prevBtn, skipBtn, redoBtn);
   const back = h('button', { class: 'back-btn' }, h('span', {}, 'VOLTAR'));
   let closed = false;
+  /** Abre a calibração de novo (outra câmera ou nova tentativa), sem voltar ao menu. */
+  const reopen = () => {
+    if (closed) return;
+    closed = true;
+    unhook();
+    vision.listeners.delete(onTrack);
+    openCalibration(vision, host);
+  };
+  const switchCamera = () => {
+    host.setCameraId(onPhone() ? '' : PHONE_CAMERA_ID);
+    reopen();
+  };
+  switchBtn.addEventListener('click', switchCamera);
   const close = (saved: boolean) => {
     if (closed) return;
     closed = true;
@@ -69,7 +88,7 @@ export function openCalibration(vision: VisionSystem, host: CalibrationHost): vo
     host.onDone(saved);
   };
   back.addEventListener('click', () => close(false));
-  const screen = h('div', { class: 'screen sub calib dim' }, h('div', { class: 'head' }, back, h('h2', {}, silver('Calibração'))), h('div', { class: 'body' }, body), preview, actions);
+  const screen = h('div', { class: 'screen sub calib dim' }, h('div', { class: 'head' }, back, h('h2', {}, silver('Calibração'))), h('div', { class: 'body' }, body), preview, camBar, actions);
   screen.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') close(false);
   });
@@ -91,6 +110,8 @@ export function openCalibration(vision: VisionSystem, host: CalibrationHost): vo
     modeH: vision.camera.mode?.height,
     modeFps: vision.camera.mode?.frameRate,
     keep30: vision.keep30.state,
+    phone: vision.camera.isExternal,
+    grab: vision.grabMode,
   });
 
   function render(): void {
@@ -103,7 +124,7 @@ export function openCalibration(vision: VisionSystem, host: CalibrationHost): vo
       }),
     );
     title.textContent = `${engine.index + 1}/${STEPS.length} · ${st.title}${st.required ? '' : ' (opcional)'}`;
-    instr.textContent = st.instr;
+    instr.textContent = st.id === 'camera' && onPhone() ? PHONE_CAMERA_INSTR : st.instr;
     extra.replaceChildren();
     if (st.id === 'altura') {
       const input = h('input', { class: 'text-input', type: 'number', min: 120, max: 220, value: engine.heightCm, 'aria-label': 'Altura em centímetros' });
@@ -155,7 +176,15 @@ export function openCalibration(vision: VisionSystem, host: CalibrationHost): vo
     updateEval(ev);
   };
   vision.listeners.add(onTrack);
+  let camText = '';
   const unhook = host.addFrameHook(() => {
+    const live = vision.camera.state === 'ao-vivo';
+    const t = live
+      ? `Câmera: ${vision.camera.label || 'padrão do sistema'}${vision.camera.missingId ? ' (a câmera salva não está ligada; usando esta)' : ''}`
+      : onPhone()
+        ? 'Câmera: celular (QR code)'
+        : 'Câmera: abrindo...';
+    if (t !== camText) camName.textContent = camText = t;
     drawPreview(ctx, vision.camera.state === 'ao-vivo' ? vision.camera.video : null, vision.latest, { box: engine.step.box, paddleWrist: engine.profile.paddleWrist });
   });
 
@@ -169,17 +198,15 @@ export function openCalibration(vision: VisionSystem, host: CalibrationHost): vo
     })
     .catch((err: Error) => {
       verdict.className = 'verdict bad';
-      const retry = btn('Tentar de novo', () => {
-        closed = true;
-        unhook();
-        vision.listeners.delete(onTrack);
-        openCalibration(vision, host);
-      });
+      const phoneNow = onPhone();
+      const retry = btn(phoneNow ? 'Mostrar o QR de novo' : 'Tentar de novo', reopen);
+      // Sem webcam (ou ela falhou): o celular é a outra câmera; com o celular, a webcam.
+      const other = btn(phoneNow ? 'Usar a webcam' : 'Usar o celular', switchCamera);
       const mouse = btn('Jogar com o mouse', () => {
         close(false);
         host.playWithMouse();
       });
       verdict.replaceChildren(h('span', { class: 'dot bad' }), err.message);
-      extra.replaceChildren(h('div', { style: 'display:flex;gap:10px;margin:10px 0' }, retry, mouse));
+      extra.replaceChildren(h('div', { style: 'display:flex;flex-wrap:wrap;gap:10px;margin:10px 0' }, retry, other, mouse));
     });
 }

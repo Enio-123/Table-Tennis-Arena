@@ -23,6 +23,17 @@ describe('onde os quadros da câmera se perdem', () => {
     expect(rateMessage({ ...r, keep30: 'escuro-demais' })).toContain('escura demais');
   });
 
+  it('câmera do celular: indicador "Celular" e avisos de Wi-Fi ou de luz, sem falar em travar exposição', () => {
+    expect(cameraChip(R({ phone: true }))).toBe('Celular 30 fps · 26 ms');
+    const wifi = R({ phone: true, source: 14, mode: 30, page: 14, analyzed: 14, keep30: 'sem-controle' });
+    expect(cameraChip(wifi)).toBe('Celular 14 de 30 fps · 26 ms');
+    expect(rateMessage(wifi)).toBe('Chegam só 14 dos 30 quadros/s do celular: aproxime o celular do roteador (Wi-Fi de 5 GHz se tiver) e feche outros apps nele');
+    expect(rateMessage(wifi)).not.toContain('exposição');
+    const dark = R({ phone: true, source: 15, mode: 15, page: 15, analyzed: 15 });
+    expect(rateMessage(dark)).toContain('câmera do celular está em 15 quadros/s (pouca luz)');
+    expect(rateMessage(R({ phone: true, source: 12, mode: 0, page: 12, analyzed: 12 }))).toContain('Chegam só 12 quadros/s do celular');
+  });
+
   it('a câmera só oferece 15 (modo lento) é outro aviso', () => {
     const r = R({ source: 15, mode: 15, page: 15, analyzed: 15 });
     expect(rateIssue(r)).toBe('modo');
